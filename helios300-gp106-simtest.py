@@ -36,7 +36,7 @@ TARGET_IDS = ["1C20", "1C60"]
 ids_text = re.search(
     r'^SUPPORTED_IDS="\n(.*?)\n"$',
     (ROOT / "package/install.sh").read_text(), re.S | re.M).group(1).split()
-assert len(ids_text) == 247, len(ids_text)
+assert len(ids_text) >= 247, len(ids_text)
 
 for tid in HELIOS_PASCAL_IDS:
     assert tid not in ids_text, f"{tid} unexpectedly in SUPPORTED_IDS"

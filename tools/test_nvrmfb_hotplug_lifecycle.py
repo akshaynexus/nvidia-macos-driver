@@ -24,10 +24,10 @@ assert 'scheduleCall(fConnectNotify, deadline)' in notify and 'thread_call_enter
 assert 'NVRMCallReference callReference(me)' in callback and 'me->fConnect.proc(me->fConnect.target, me->fConnect.ref)' in callback
 assert '&fConnectNotify' in extract(src, 'void NVRMNVDAFramebuffer::stop(')
 assert src.index('fConnectNotify = nvrmfbCall(connectNotifyFire, this)') < src.index('super::start(provider)')
-assert 'return !fDpyLost && fEdidSize >= 128;' in src
+assert 'return !fDpyLost && !fHidden && fEdidSize >= 128;' in src
 hotplug = extract(src, 'void NVRMNVDAFramebuffer::hotplugFire(')
 missing = hotplug[hotplug.index('for (int k = 0; k < gNDpy; k++'):]
-missing = missing[:missing.index('if (!added) return;')]
+missing = missing[:missing.index('surroundCheck();')]
 assert 'if (!me->fKms->getDynamicDisplayInfo(me->fDev, dd) || dd->connected) continue;' in missing
 assert 'fb->fDpyLost = true;' in missing and 'fb->fEdidSize = 0;' in missing and 'fb->clearDisplayAudioProperties();' in missing
 assert hotplug.index('if (sl) IORecursiveLockUnlock(sl);') < hotplug.index('notify[f]->notifyConnectionChanged(500);')
@@ -48,12 +48,13 @@ kConnectionSupportsHLDDCSense=10,kConnectionSupportsAppleSense=11,kConnectionSup
 kConnectionDisplayParameterCount=13,kConnectionDisplayParameters=14,kIOConnectionBuiltIn=1,kIODDCBlockTypeEDID=1 };
 #define FBSEL(a) char _s[5]={(char)((a)>>24),(char)((a)>>16),(char)((a)>>8),(char)(a),0}
 #define FBLOG(...) ((void)0)
+#define FBLOGV(...) ((void)0)
 static void nvu_copy(void*d,const void*s,size_t n){std::memcpy(d,s,n);}
 static void clock_interval_to_deadline(unsigned ms,int,std::uint64_t*d){*d=ms;} static int kMillisecondScale=1;
 struct OSObject{int refs=1;void retain(){++refs;}void release(){--refs;}};
 class Base{public:IOReturn getAttributeForConnection(IOIndex,IOSelect,std::uintptr_t*){return 77;}};
 struct NVRMNVDAFramebuffer:OSObject,Base{
-using super=Base; bool fDpyLost=false,fInternal=false,fConnectFired=false; unsigned fEdidSize=0,fIndex=0; UInt8 fEdid[256]={};
+using super=Base; bool fDpyLost=false,fHidden=false,fInternal=false,fConnectFired=false; volatile int fConnectOwed=0; unsigned fEdidSize=0,fIndex=0; UInt8 fEdid[256]={};
 volatile int fStopping=0; thread_call_t fConnectNotify=reinterpret_cast<void*>(1);
 struct{void(*proc)(void*,void*);void*target;void*ref;}fConnect{}; unsigned scheduled=0;std::uint64_t deadline=0;
 void scheduleCall(thread_call_t,std::uint64_t d){++scheduled;deadline=d;retain();}
@@ -62,6 +63,7 @@ void notifyConnectionChanged(unsigned); static void connectNotifyFire(thread_cal
 };
 class NVRMCallReference{OSObject*p;public:explicit NVRMCallReference(OSObject*v):p(v){}~NVRMCallReference(){p->release();}};
 static int OSAddAtomic(int,volatile int*v){return *v;}
+static bool OSCompareAndSwap(int o,int n,volatile int*v){if(*v!=o)return false;*v=n;return true;}
 '''
 checks = r'''
 int main(){NVRMNVDAFramebuffer f;std::uintptr_t v=0;f.fEdidSize=128;

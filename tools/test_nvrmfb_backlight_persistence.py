@@ -15,6 +15,7 @@ def between(source, start, end):
 
 
 fixture = r'''#include <cassert>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -94,6 +95,11 @@ static bool OSCompareAndSwap(UInt32 oldValue, UInt32 newValue, volatile UInt32 *
 #define OSDeclareDefaultStructors(type)
 #define OSDefineMetaClassAndStructors(type, base)
 #define BLLOG(...) do {} while (0)
+// The handler takes this lock around its flags and its parameter dictionary; the stand-in counts the pairs.
+struct IOLock { int held = 0; int taken = 0; };
+static IOLock gBacklightLockStorage; static IOLock *gBacklightLock = &gBacklightLockStorage;
+static void IOLockLock(IOLock *l) { assert(l->held == 0); l->held = 1; l->taken++; }
+static void IOLockUnlock(IOLock *l) { assert(l->held == 1); l->held = 0; }
 struct IOService : IORegistryEntry {
     IOReturn result = kIOReturnSuccess;
     NvU32 lastPercent = 0;
@@ -146,6 +152,10 @@ struct NVRMBacklightHandler : IODisplayParameterHandler {
     volatile SInt32 fPersistPending = -1;
     volatile UInt64 fPersistDeadline = 0;
     SInt32 fRestoreLevel = -1;
+    bool fEdp = false;
+    bool fHaveSaved = false;
+    volatile bool fUserSeen = false;
+    volatile bool fUserMoved = false;
     OSDictionary *fParameters = nullptr;
     static const OSSymbol *sBrightnessProbe, *sLinearBrightnessProbe;
     bool init() { return true; }
@@ -153,11 +163,13 @@ struct NVRMBacklightHandler : IODisplayParameterHandler {
     static NVRMBacklightHandler *withRM(IOService *, NvU32);
     bool setDisplay(IODisplay *) override;
     bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32);
+    int restoreExternal(SInt32);
     static void applyFire(thread_call_param_t, thread_call_param_t);
     static void persistFire(thread_call_param_t, thread_call_param_t);
 };
 const OSSymbol *NVRMBacklightHandler::sBrightnessProbe = nullptr;
 const OSSymbol *NVRMBacklightHandler::sLinearBrightnessProbe = nullptr;
+static IOReturn nvrmEdpSet(NVRMBacklightHandler *, IOService *, unsigned) { return kIOReturnSuccess; }   // the DPCD fallback has its own test
 '''
 
 
@@ -289,6 +301,55 @@ int main() {
     IORegistryEntry::options->values.erase(NVRM_BACKLIGHT_VAR);
     auto missing = NVRMBacklightHandler::withRM(&rm, 71);
     assert(missing->fUserLevel == (SInt32)nvrm_backlight_from_percent(71) && missing->fRestoreLevel == -1);
+    // The display stack's start-up default of 100% must not overwrite the saved level (saved 02 E5 43 became 02 FF FF).
+    IORegistryEntry::options->values[NVRM_BACKLIGHT_VAR] = {2, 0xE5, 0x43};
+    auto boot = NVRMBacklightHandler::withRM(&rm, 100);
+    IODisplay bootDisplay;
+    assert(boot->setDisplay(&bootDisplay));
+    for (int i = 0; i < 3; ++i) {
+        assert(boot->doIntegerSet(&user, gIODisplayBrightnessKey, 65535));
+        NVRMBacklightHandler::applyFire(boot, nullptr);
+    }
+    assert(savedValue() == 0x43E5 && boot->fPersist->enters == 0);          // nothing queued to be saved
+    assert(rm.lastPercent == nvrm_backlight_to_percent(0x43E5));           // the panel stays at the saved level
+    assert(boot->fUserLevel == 0x43E5);
+    // a real choice afterwards is honoured, including the maximum
+    assert(boot->doIntegerSet(&user, gIODisplayBrightnessKey, 30000));
+    NVRMBacklightHandler::applyFire(boot, nullptr); fireSave(boot);
+    assert(savedValue() == 30000);
+    assert(boot->doIntegerSet(&user, gIODisplayBrightnessKey, 65535));
+    NVRMBacklightHandler::applyFire(boot, nullptr); fireSave(boot);
+    assert(savedValue() == 65535 && rm.lastPercent == 100);
+    // with nothing saved, a first request for the maximum is a real choice
+    IORegistryEntry::options->values.erase(NVRM_BACKLIGHT_VAR);
+    auto fresh = NVRMBacklightHandler::withRM(&rm, 50);
+    IODisplay freshDisplay;
+    assert(fresh->setDisplay(&freshDisplay));
+    assert(fresh->doIntegerSet(&user, gIODisplayBrightnessKey, 65535));
+    NVRMBacklightHandler::applyFire(fresh, nullptr); fireSave(fresh);
+    assert(savedValue() == 65535);
+    // A level kept outside NVRAM (debug.nvrmfb_backlight_restore): NVRAM came back with an old maximum. Before the user
+    // moves the brightness, the restore is applied, shown, written to /options, and the start-up maximum stays clamped.
+    setSaved(100);   // a legacy one-byte record: 100 % -> logical 65535
+    auto lost = NVRMBacklightHandler::withRM(&rm, 100);
+    IODisplay lostDisplay;
+    assert(lost->setDisplay(&lostDisplay));
+    NVRMBacklightHandler::applyFire(lost, nullptr);
+    assert(lost->doIntegerSet(&user, gIODisplayBrightnessKey, 65535));   // the display stack's start-up maximum
+    NVRMBacklightHandler::applyFire(lost, nullptr);
+    { int before = gBacklightLock->taken; assert(lost->restoreExternal(16384) == 0); assert(gBacklightLock->taken > before && gBacklightLock->held == 0); }
+    assert(lost->fUserLevel == 16384 && lost->fPending == 16384 && savedValue() == 16384);
+    assert(lostDisplay.parameters->values[gIODisplayBrightnessKey] == 16384);
+    NVRMBacklightHandler::applyFire(lost, nullptr);
+    assert(rm.lastPercent == nvrm_backlight_to_percent(16384));
+    assert(lost->doIntegerSet(&user, gIODisplayBrightnessKey, 65535));   // a repeated start-up maximum is not a choice
+    NVRMBacklightHandler::applyFire(lost, nullptr);
+    assert(rm.lastPercent == nvrm_backlight_to_percent(16384));
+    assert(lost->restoreExternal(70000) == EINVAL && lost->restoreExternal(-1) == EINVAL);
+    // once the user moves the slider, an external restore is refused and the user's level stays
+    assert(lost->doIntegerSet(&user, gIODisplayBrightnessKey, 20000));
+    NVRMBacklightHandler::applyFire(lost, nullptr);
+    assert(lost->restoreExternal(16384) == EBUSY && lost->fUserLevel == 20000);
     puts("PASS: fractional targets survive probes, hardware-percent quantization, power requests and restart; legacy storage, endpoints and failed writes are covered.");
 }
 '''

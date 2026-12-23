@@ -14,10 +14,19 @@
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>         // kIONVRAMSyncNowPropertyKey
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 
 #define NVRM_GUARD_VAR "nullmoth-nv-starts"
+// Writes to /options stay in the kernel's copy of NVRAM until macOS syncs it (normally at shutdown). A panic never gets
+// there, so a boot that panicked lost its increment: six panicking boots on one card all read "start 1" (#529) and the
+// guard never tripped. Every change of the counter asks for the sync at once (the same key the nvram tool uses).
+static inline void nvrm_guard_sync(IORegistryEntry *options)
+{
+    if (options) options->setProperty(kIONVRAMSyncNowPropertyKey, kOSBooleanTrue);
+}
 #define NVRM_GUARD_OK_VAR "nullmoth-nv-ok"
 #define NVRM_GUARD_LIMIT 2
 
@@ -30,6 +39,26 @@ static inline unsigned nvrm_guard_starts(IORegistryEntry *options)
     return n;
 }
 
+// The guard's answer is decided once per boot, by the first driver that asks (NVRM, before it counts its own start),
+// and kept in the registry root, which every NullMoth kext sees and which does not survive a restart. 3.0 let NVAccel
+// and NVRMFB read the NVRAM count again after NVRM had raised it: on "start 2" NVRM brought the card up and the other
+// two read 2 and refused without a word, so the boot had no accelerator and no framebuffer and counted as a failed
+// start (#633).
+#define NVRM_GUARD_BOOT_KEY "nullmoth-guard-off-this-boot"
+static inline bool nvrm_guard_latched(bool now)
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    if (!root)
+        return now;
+    if (OSObject *o = root->copyProperty(NVRM_GUARD_BOOT_KEY)) {
+        const bool off = (o == kOSBooleanTrue);
+        o->release();
+        return off;
+    }
+    root->setProperty(NVRM_GUARD_BOOT_KEY, now ? kOSBooleanTrue : kOSBooleanFalse);
+    return now;
+}
+
 static inline bool nvrm_driver_off(void)
 {
     char arg[8];
@@ -39,7 +68,7 @@ static inline bool nvrm_driver_off(void)
     if (!options)
         return false;  // NVRAM not published yet: the boot-arg alone decides, as before
     OSObject *flag = options->copyProperty("nullmoth-remove");
-    const bool guard = nvrm_guard_starts(options) >= NVRM_GUARD_LIMIT;
+    const bool guard = nvrm_guard_latched(nvrm_guard_starts(options) >= NVRM_GUARD_LIMIT);
     options->release();
     if (flag) { flag->release(); return true; }
     return guard;
@@ -62,6 +91,7 @@ static inline void nvrm_guard_count_start(void)
     if (!options) return;
     unsigned char n = (unsigned char)(nvrm_guard_starts(options) + 1);
     if (OSData *d = OSData::withBytes(&n, 1)) { gNvrmGuardCounted = options->setProperty(NVRM_GUARD_VAR, d); d->release(); }
+    nvrm_guard_sync(options);
     options->release();
     if (gNvrmGuardCounted)
         IOLog("NVRM: boot guard: start %u without a display so far (the driver turns itself off after %u)\n", n, NVRM_GUARD_LIMIT);
@@ -86,6 +116,7 @@ static inline void nvrm_guard_pause_for_wait(unsigned ms)
         unsigned char m = (unsigned char)(n - 1);
         if (m == 0) { options->removeProperty(NVRM_GUARD_VAR); written = nvrm_guard_starts(options) == 0; }
         else if (OSData *d = OSData::withBytes(&m, 1)) { written = options->setProperty(NVRM_GUARD_VAR, d); d->release(); }
+        nvrm_guard_sync(options);
     }
     options->release();
     if (!written) { gNvrmGuardPause = 2; return; }
@@ -105,6 +136,7 @@ static inline void nvrm_guard_resume_after_wait(bool guardCleared)
     unsigned char n = (unsigned char)(nvrm_guard_starts(options) + 1);
     bool written = false;
     if (OSData *d = OSData::withBytes(&n, 1)) { written = options->setProperty(NVRM_GUARD_VAR, d); d->release(); }
+    nvrm_guard_sync(options);
     options->release();
     if (written)
         IOLog("NVRM: boot guard: start %u counted again, arming the display (the driver turns itself off after %u)\n", n, NVRM_GUARD_LIMIT);
@@ -119,6 +151,7 @@ static inline void nvrm_guard_display_up(const char *why)
     IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (!options) return;
     options->removeProperty(NVRM_GUARD_VAR);
+    nvrm_guard_sync(options);
     OSObject *ok = options->copyProperty(NVRM_GUARD_OK_VAR);
     if (ok) ok->release();
     else if (OSData *d = OSData::withBytes("1", 1)) { options->setProperty(NVRM_GUARD_OK_VAR, d); d->release(); }

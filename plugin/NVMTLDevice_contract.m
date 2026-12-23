@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #import <Metal/Metal.h>
@@ -41,9 +41,23 @@ static void nvbt(const char *tag, int *count, int max);
     // synchronizeResource (GPU -> CPU). Apple's OpenCL wraps every cl_mem this way; importing the pages zero-copy put
     // every kernel access across PCIe instead (a 5600x4200 byte-image rotate: 6.6 s per dispatch, Geekbench 6 OpenCL
     // Horizon Detection hit the 60 s GPU watchdog). The caller's pages become the managed shadow, so contents is still
-    // the caller's pointer, and the GPU side lives in VRAM. Under 1 MiB the transfer outweighs the win (the same
-    // threshold the Shared pair uses), so small buffers stay zero-copy.
-    if (sm == MTLStorageModeManaged && a1 >= (1u << 20) && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
+    // the caller's pointer, and the GPU side lives in VRAM.
+    // This used to apply only from 1 MiB up, on the theory that a small buffer's transfer outweighs the win. It does
+    // not: the transfer is one DMA of the dirty range per submission, while a kernel that reads a small buffer reads it
+    // once per thread. Geekbench 7 OpenCL keeps exactly its hottest data in small cl_mem objects - Particle Physics'
+    // whole state (4 buffers, 0.1 MB, 1000 dispatches per chain), Video Filter's colour LUT (read per pixel), the
+    // network weights and biases in Blur / Face / Super Resolution, the path tracer's ray counters (atomics) - and
+    // every one of those accesses crossed PCIe: those workloads ran at 0.4-12% of the same card under OpenCL on
+    // Windows, while the two whose buffers are all large (Horizon, Fluid) ran at 64-82%.
+    // NVMTL_MANAGED_VRAM_MIN=<bytes> sets the floor (1048576 restores the old behaviour).
+    static NSUInteger vramMin = NSUIntegerMax;
+    if (vramMin == NSUIntegerMax) {
+        const char *e = getenv("NVMTL_MANAGED_VRAM_MIN");
+        vramMin = e && *e ? (NSUInteger)strtoull(e, NULL, 0) : 0;
+        nvlog("newBufferWithBytesNoCopy: managed buffers from %lu bytes get a VRAM copy (NVMTL_MANAGED_VRAM_MIN=%s)",
+              (unsigned long)vramMin, e ? e : "unset");
+    }
+    if (sm == MTLStorageModeManaged && a1 >= vramMin && nvmtl_vk_buffer_import_host(a0, a1, &b->_shadow) == 0) {
         if (nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0) {
             [b didModifyRange:NSMakeRange(0, a1)];
             { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes -> VRAM copy, caller's pages are the shadow", (unsigned long)a1); }
@@ -52,6 +66,31 @@ static void nvbt(const char *tag, int *count, int max);
         nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM refused - the GPU reads the caller's pages directly", (unsigned long)a1);
         b->_b = b->_shadow; memset(&b->_shadow, 0, sizeof b->_shadow);
         return b;
+    }
+    // NVMTL_MANAGED_OWNED_VRAM=1: a Managed range the driver cannot import (an unaligned pointer or an unpadded length)
+    // used to fall to the copy below, where the GPU reads a system-memory copy over PCIe. It now gets a VRAM working
+    // copy like an importable one: owned staging memory carries the transfers and the caller's pages stay what contents
+    // returns (nvmtl_shared_wc.h finds the changed pages at each submit).
+    if (sm == MTLStorageModeManaged && a1 >= vramMin) {
+        static int owned = -1;
+        if (owned < 0) { const char *e = getenv("NVMTL_MANAGED_OWNED_VRAM"); owned = e && e[0] == '1';
+                         nvlog("newBufferWithBytesNoCopy: unimportable managed ranges %s (NVMTL_MANAGED_OWNED_VRAM=%s)", owned ? "get a VRAM copy with owned staging" : "use the system-memory copy", e ? e : "unset"); }
+        if (owned) {
+            nvmtl_swc *s = (nvmtl_swc *)calloc(1, sizeof *s);
+            memset(&b->_shadow, 0, sizeof b->_shadow);
+            if (s && nvmtl_swc_init(s, a1) == 0 && nvmtl_vk_buffer_create(a1, 1, &b->_shadow) == 0 && b->_shadow.map &&
+                nvmtl_vk_buffer_create(a1, 0, &b->_b) == 0 && !b->_b.map) {
+                b->_hostPtr = a0; b->_hostLen = (size_t)a1; b->_swc = s;
+                { static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: managed %lu bytes at %p cannot be imported -> VRAM copy with owned staging", (unsigned long)a1, a0); }
+                return b;
+            }
+            if (s) { nvmtl_swc_free(s); free(s); }
+            if (b->_shadow.buf) nvmtl_vk_buffer_destroy(&b->_shadow);
+            memset(&b->_shadow, 0, sizeof b->_shadow);
+            if (b->_b.buf) nvmtl_vk_buffer_destroy(&b->_b);
+            memset(&b->_b, 0, sizeof b->_b);
+            nvlog("newBufferWithBytesNoCopy: managed %lu bytes: VRAM copy refused - the system-memory copy", (unsigned long)a1);
+        }
     }
     if (nvmtl_vk_buffer_import_host(a0, a1, &b->_b) == 0) {
         static int said; if (!said++) nvlog("newBufferWithBytesNoCopy: IMPORTED the caller's pages (%lu bytes at %p) \u2014 zero copy", (unsigned long)a1, a0);
@@ -80,7 +119,15 @@ static void nvbt(const char *tag, int *count, int max);
 - (NSUInteger)resourcePatchingTypeForResourceType:(NSUInteger)a0 { return 0; }
 - (void)setMetalAssertionsEnabled:(BOOL)a0 { nvlog("setMetalAssertionsEnabled: (ignored)"); }
 - (NSUInteger)singleFPConfig { return 0; }
-- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return MTLSizeMake(32, 32, 1); }
-- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 { return MTLSizeMake(32, 32, 1); }
-- (MTLSize)tileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return MTLSizeMake(32, 32, 1); }
+// Sparse tile sizes are the device's own sparse block shapes (nvmtl_sparse_query.h); a format the device reports none for has size (0, 0, 0).
+static MTLSize nvmtl_sparse_size(NSUInteger type, NSUInteger pixelFormat, NSUInteger samples) {
+    uint32_t vk = 0, bpp = 0, g[3] = { 0, 0, 0 }; int a8 = 0;
+    if (nvmtl_pixfmt((MTLPixelFormat)pixelFormat, &vk, &bpp, &a8) || a8 || nvmtl_vk_sparse_granularity(vk, type == MTLTextureType3D, (uint32_t)samples, g)) return MTLSizeMake(0, 0, 0);
+    return MTLSizeMake(g[0], g[1], g[2]);
+}
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return nvmtl_sparse_size(a0, a1, a2); }
+- (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 sparsePageSize:(NSInteger)a3 { return nvmtl_sparse_size(a0, a1, a2); }
+- (MTLSize)tileSizeWithTextureType:(NSUInteger)a0 pixelFormat:(NSUInteger)a1 sampleCount:(NSUInteger)a2 { return nvmtl_sparse_size(a0, a1, a2); }
+- (NSUInteger)sparseTileSizeInBytes { uint32_t g[3]; return (NSUInteger)nvmtl_sparse_tile_bytes(nvmtl_vk_sparse_granularity(VK_FORMAT_R8G8B8A8_UNORM, 0, 1, g) == 0); }
+- (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(NSInteger)pageSize { return [self sparseTileSizeInBytes]; }
 @end

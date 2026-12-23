@@ -12,9 +12,25 @@ mod diagnostics;
 mod dynamic_memcpy;
 mod emitter;
 mod emit_tiers;
+mod icb_encode;
 mod imageblock;
+pub(crate) mod tile_imageblock;
 mod inline;
+mod local_field_forward;
+
+/// The whole-module inline the emitter uses for an unmodeled placeholder, for a caller outside the emitter: the
+/// ray-query lowering runs after emission and sees the same shape only there.
+pub(crate) fn inline_all_internal_calls_for_retry(san_ll: &str) -> Option<String> {
+    let out = inline::inline_all_internal_calls(san_ll)
+        .or_else(|| inline::inline_all_internal_calls_ungated(san_ll))
+        .map(|inlined| local_field_forward::forward_local_pointer_fields(&inlined).unwrap_or(inlined));
+    if let (Some(path), Some(text)) = (std::env::var_os("NVMTL_INLINE_RETRY_DUMP"), out.as_ref()) {
+        let _ = std::fs::write(path, text);
+    }
+    out
+}
 mod inline_sampler;
+mod sampler_table;
 pub(crate) mod ir;
 mod lex;
 mod opaque_image_select;
@@ -51,8 +67,11 @@ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
     }
     // first: older toolchains write a constexpr sampler as an integer in the call, which reflection and the sampler pass
     // only know in the metadata form
-    match inline_sampler::lower_inline_sampler_constants(san_ll) {
-        std::borrow::Cow::Borrowed(borrowed) => lower_air_text_rest(borrowed),
+    let san_ll = sampler_table::lower_global_sampler_tables(san_ll);
+    match inline_sampler::lower_inline_sampler_constants(&san_ll) {
+        std::borrow::Cow::Borrowed(borrowed) => {
+            std::borrow::Cow::Owned(lower_air_text_rest(borrowed).into_owned())
+        }
         std::borrow::Cow::Owned(owned) => {
             std::borrow::Cow::Owned(lower_air_text_rest(&owned).into_owned())
         }
@@ -60,6 +79,13 @@ pub(crate) fn lower_air_text(san_ll: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn lower_air_text_rest(san_ll: &str) -> std::borrow::Cow<'_, str> {
+    match icb_encode::lower_command_encoders(san_ll) {
+        std::borrow::Cow::Borrowed(same) => lower_air_text_rest_inner(same),
+        std::borrow::Cow::Owned(lowered) => std::borrow::Cow::Owned(lower_air_text_rest_inner(&lowered).into_owned()),
+    }
+}
+
+fn lower_air_text_rest_inner(san_ll: &str) -> std::borrow::Cow<'_, str> {
     let lowered = match cl_constant::lower_cl_constant_args(san_ll) {
         std::borrow::Cow::Borrowed(borrowed) => async_copy::lower_simdgroup_async_copy(borrowed),
         std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(async_copy::lower_simdgroup_async_copy_owned(owned)),
@@ -108,10 +134,19 @@ fn lower_air_text_rest(san_ll: &str) -> std::borrow::Cow<'_, str> {
 
 pub(crate) fn lower_air_text_owned(san_ll: String) -> String {
     let san_ll = copysign_text::lower_copysign(&san_ll).unwrap_or(san_ll);
+    let san_ll = match sampler_table::lower_global_sampler_tables(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => san_ll,
+        std::borrow::Cow::Owned(lowered) => lowered,
+    };
     let san_ll = match inline_sampler::lower_inline_sampler_constants(&san_ll) {
         std::borrow::Cow::Borrowed(_) => san_ll,
         std::borrow::Cow::Owned(lowered) => lowered,
     };
+    let lowered_icb = match icb_encode::lower_command_encoders(&san_ll) {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(lowered) => Some(lowered),
+    };
+    let san_ll = lowered_icb.unwrap_or(san_ll);
     let lowered = ptr_phi_load::sink_pointer_phi_loads_owned(ptr_table_offsets::offset_pointer_tables_owned(atomicrmw_text::lower_raw_atomicrmw_owned(
         dynamic_memcpy::lower_dynamic_length_memcpy_owned(async_copy::lower_simdgroup_async_copy_owned(
             match cl_constant::lower_cl_constant_args(&san_ll) {
@@ -173,6 +208,7 @@ pub(crate) use rewrites::{
     construct_interface_cross_binding_pointer_values_module, construct_opaque_image_selects_module,
     construct_atomic_storage_image_formats_module,
     split_mismatched_copy_memory_module,
+    construct_composite_atomic_pointer_lvalues_module,
     construct_physical_atomic_pointer_lvalues_module, construct_workgroup_atomic_floats_module,
     eliminate_dead_pointer_values_module, eliminate_dead_values_module,
     lower_unobserved_bda_aggregate_pointer_fields_module, prune_constant_branches_module,
@@ -244,7 +280,9 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
 
 /// See stencil_export: a fragment stencil export lowered to a per-bit discard the driver replays.
 pub(crate) fn lower_stencil_export_module(module: &mut crate::spirv_module::Module) -> bool {
-    stencil_export::lower_stencil_export(module)
+    // A module the per-bit lowering cannot take (it already has push constants, for one) still must not reach NAK with the
+    // stencil-export capability: NAK hard-asserts on it and the app hangs on its first frame (#193). Its stencil write is dropped.
+    stencil_export::lower_stencil_export(module) || stencil_export::drop_stencil_export(module)
 }
 
 /// See short_access_chain: an access chain that stops short of its result pointee by first-member descent only.

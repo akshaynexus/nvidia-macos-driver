@@ -14,10 +14,19 @@
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOKitKeys.h>         // kIONVRAMSyncNowPropertyKey
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 
 #define NVRM_GUARD_VAR "nullmoth-nv-starts"
+// Writes to /options stay in the kernel's copy of NVRAM until macOS syncs it (normally at shutdown). A panic never gets
+// there, so a boot that panicked lost its increment: six panicking boots on one card all read "start 1" (#529) and the
+// guard never tripped. Every change of the counter asks for the sync at once (the same key the nvram tool uses).
+static inline void nvrm_guard_sync(IORegistryEntry *options)
+{
+    if (options) options->setProperty(kIONVRAMSyncNowPropertyKey, kOSBooleanTrue);
+}
 #define NVRM_GUARD_OK_VAR "nullmoth-nv-ok"
 #define NVRM_GUARD_LIMIT 2
 #define NVRM_BACKLIGHT_VAR "nullmoth-backlight"
@@ -64,6 +73,26 @@ static inline bool nvrm_backlight_read(IORegistryEntry *options, UInt32 *level)
     return true;
 }
 
+// A request for exactly the maximum that arrives as the FIRST user request, while a saved level below the maximum exists,
+// is the display stack initialising its parameters to full brightness (it was seen repeating at every start), not a
+// choice: a person moves through intermediate levels with the keys or the slider. Such a request is applied like a power
+// request (clamped to the saved target) and never persisted, which used to overwrite the saved level with the maximum on
+// every boot.
+static inline bool nvrm_backlight_startup_default(bool userRequest, UInt32 level, bool haveSaved, bool userSeen, SInt32 userLevel)
+{
+    return userRequest && haveSaved && !userSeen && level == (UInt32)kNVRMBacklightMax && userLevel < (SInt32)kNVRMBacklightMax;
+}
+
+// A level restored from outside the kernel (debug.nvrmfb_backlight_restore, written by the installed backlight job from
+// its own copy of the last level) is for firmware that does not keep NVRAM variables across a restart, where /options
+// comes back with an old value. It is taken only while the user has not moved the brightness this boot: a request for
+// exactly the maximum does not count as moving it (the display stack sends one at every start, see above), any other
+// user request does, and from then on the user's choice wins.
+static inline bool nvrm_backlight_external_restore_ok(bool userMoved, SInt32 level)
+{
+    return !userMoved && level >= 0 && level <= (SInt32)kNVRMBacklightMax;
+}
+
 static inline bool nvrm_backlight_write(IORegistryEntry *options, UInt32 level)
 {
     if (!options || level > kNVRMBacklightMax) return false;
@@ -87,6 +116,26 @@ static inline unsigned nvrm_guard_starts(IORegistryEntry *options)
     return n;
 }
 
+// The guard's answer is decided once per boot, by the first driver that asks (NVRM, before it counts its own start),
+// and kept in the registry root, which every NullMoth kext sees and which does not survive a restart. 3.0 let NVAccel
+// and NVRMFB read the NVRAM count again after NVRM had raised it: on "start 2" NVRM brought the card up and the other
+// two read 2 and refused without a word, so the boot had no accelerator and no framebuffer and counted as a failed
+// start (#633).
+#define NVRM_GUARD_BOOT_KEY "nullmoth-guard-off-this-boot"
+static inline bool nvrm_guard_latched(bool now)
+{
+    IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+    if (!root)
+        return now;
+    if (OSObject *o = root->copyProperty(NVRM_GUARD_BOOT_KEY)) {
+        const bool off = (o == kOSBooleanTrue);
+        o->release();
+        return off;
+    }
+    root->setProperty(NVRM_GUARD_BOOT_KEY, now ? kOSBooleanTrue : kOSBooleanFalse);
+    return now;
+}
+
 static inline bool nvrm_driver_off(void)
 {
     char arg[8];
@@ -96,7 +145,7 @@ static inline bool nvrm_driver_off(void)
     if (!options)
         return false;  // NVRAM not published yet: the boot-arg alone decides, as before
     OSObject *flag = options->copyProperty("nullmoth-remove");
-    const bool guard = nvrm_guard_starts(options) >= NVRM_GUARD_LIMIT;
+    const bool guard = nvrm_guard_latched(nvrm_guard_starts(options) >= NVRM_GUARD_LIMIT);
     options->release();
     if (flag) { flag->release(); return true; }
     return guard;
@@ -112,6 +161,7 @@ static inline void nvrm_guard_count_start(void)
     if (!options) return;
     unsigned char n = (unsigned char)(nvrm_guard_starts(options) + 1);
     if (OSData *d = OSData::withBytes(&n, 1)) { options->setProperty(NVRM_GUARD_VAR, d); d->release(); }
+    nvrm_guard_sync(options);
     options->release();
     IOLog("NVRM: boot guard: start %u without a display so far (the driver turns itself off after %u)\n", n, NVRM_GUARD_LIMIT);
 }
@@ -125,6 +175,7 @@ static inline void nvrm_guard_display_up(const char *why)
     IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
     if (!options) return;
     options->removeProperty(NVRM_GUARD_VAR);
+    nvrm_guard_sync(options);
     OSObject *ok = options->copyProperty(NVRM_GUARD_OK_VAR);
     if (ok) ok->release();
     else if (OSData *d = OSData::withBytes("1", 1)) { options->setProperty(NVRM_GUARD_OK_VAR, d); d->release(); }

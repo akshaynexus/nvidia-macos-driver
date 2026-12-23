@@ -32,8 +32,8 @@ pub(crate) mod types;
 
 pub use fc_air_specialize::specialize_air_function_constants;
 pub use fc_specialize::{
-    specialize_function_constant_bytes, specialize_function_constants,
-    specialize_function_constants_zero,
+    apply_function_constant_values, fc_spec_id, specialize_function_constant_bytes, specialize_function_constants,
+    specialize_function_constants_as_spec_ids, specialize_function_constants_zero, SpecConstantEntry,
 };
 pub use passthrough::{
     translate_passthrough, translate_passthrough_specialized, translate_vertex_observer,
@@ -84,6 +84,13 @@ pub fn translate_sanitized_native(
 ) -> Result<Vec<u8>, String> {
     translate_sanitized_native_with_options(san_ll, stage, tmp, passes::TransformOptions::default())
 }
+
+/// Rewrites a tile function (implicit imageblock access) into a compute kernel that reads and writes the colour attachments
+/// as storage images, one threadgroup per `tile`; see native/tile_imageblock.rs.
+pub fn rewrite_tile_kernel(san_ll: &str, tile: [u32; 2], samples: u32) -> Result<String, String> {
+    native::tile_imageblock::rewrite(san_ll, tile, samples)
+}
+pub const TILE_TEXTURE_BASE: u32 = native::tile_imageblock::TILE_TEXTURE_BASE;
 
 fn lower_air_text_if_enabled(san_ll: &str) -> Cow<'_, str> {
     native::lower_air_text(san_ll)
@@ -162,6 +169,7 @@ fn options_for_air(
     Ok(options)
 }
 
+#[derive(Clone)]
 struct StageMeta {
     frag: Option<meta::FragMeta>,
     vert: Option<meta::VertMeta>,
@@ -169,7 +177,39 @@ struct StageMeta {
     entry_name: Option<String>,
 }
 
+thread_local! {
+    /// `parse_stage_meta` results for the translation in progress (`with_parse_cache`): reflection and translation read
+    /// the same lowered text, and parsing its metadata again was 3-7% of translation time. Keyed by the whole text.
+    static STAGE_META: std::cell::RefCell<Vec<(String, passes::Stage, StageMeta)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn parse_stage_meta(san_ll: &str, stage: passes::Stage) -> StageMeta {
+    if !native::ir::parse_cache::is_active() {
+        return parse_stage_meta_uncached(san_ll, stage);
+    }
+    let hit = STAGE_META.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(text, s, _)| *s == stage && text == san_ll)
+            .map(|(_, _, m)| m.clone())
+    });
+    if let Some(m) = hit {
+        return m;
+    }
+    let m = parse_stage_meta_uncached(san_ll, stage);
+    STAGE_META.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() == 2 {
+            cache.remove(0);
+        }
+        cache.push((san_ll.to_owned(), stage, m.clone()));
+    });
+    m
+}
+
+fn parse_stage_meta_uncached(san_ll: &str, stage: passes::Stage) -> StageMeta {
     match stage {
         passes::Stage::Fragment => {
             let (frag, entry_name) = meta::parse_air_fragment_meta_with_entry(san_ll);
@@ -834,7 +874,45 @@ pub fn translate_native_no_retry_with_options(
     .map(|finished| finished.bytes)
 }
 
+/// An acceleration structure the entry stores into a local object (VFX's `Raytracer { constants, accel, table }`) and
+/// a helper loads back cannot cross the call, so the ray-query lowering, which runs after emission, finds it "defined
+/// nowhere" and refuses the pipeline. Inlining the helpers puts the load next to the store; the translation then runs
+/// once more on the inlined module. Measured on VFX (macOS 26.7.1): vfx_ray_tracer and eight other RT kernels were
+/// refused this way, and loginwindow and SecurityAgent divided by the thread count of the nil pipeline in a loop
+/// (#624, #569). Only that refusal retries, and only when the inliner changed the module.
+/// The refusals that mean a value could not cross a helper call: an acceleration structure kept in a local object
+/// (VFX's RT kernels), and a texture or device pointer a helper returns, which comes back as a bare 64-bit handle
+/// (VFX's pbr_fragment and particle fragment shaders: "SampledImage ... inconsistent" with an i64 image operand, and an
+/// access chain whose base is an i64). Measured on VFX (macOS 26.7.1): LLVM's inliner on the same modules makes all
+/// of them translate and validate.
+fn needs_helper_inline(error: &str) -> bool {
+    (error.contains("ray query: the acceleration structure operand") && error.contains("has no definition"))
+        || error.contains("owned SampledImage image, sampler, and result types are inconsistent")
+        || (error.contains("violates its access-chain contract") && error.contains("(TypeInt 64 0), which is not a pointer type"))
+}
+
+fn ray_query_inline_retry<T>(san_ll: &str, first: Result<T, String>, again: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+    match first {
+        Err(error) if needs_helper_inline(&error) => {
+            match native::inline_all_internal_calls_for_retry(san_ll) {
+                Some(inlined) => again(&inlined).map_err(|second| format!("{error}; with the helpers inlined: {second}")),
+                None => Err(error),
+            }
+        }
+        other => other,
+    }
+}
+
 pub fn translate_native_no_retry_constructed_with_options(
+    san_ll: &str,
+    stage: passes::Stage,
+    options: passes::TransformOptions,
+) -> Result<Vec<u8>, String> {
+    let first = translate_native_no_retry_constructed_once(san_ll, stage, options);
+    ray_query_inline_retry(san_ll, first, |inlined| translate_native_no_retry_constructed_once(inlined, stage, options))
+}
+
+fn translate_native_no_retry_constructed_once(
     san_ll: &str,
     stage: passes::Stage,
     options: passes::TransformOptions,
@@ -1163,6 +1241,7 @@ fn finish_module(
     native::construct_cfg_functions_module(&mut out, &cfg_construction_functions)
         .map_err(FinishFailure::cfg)?;
     native::construct_physical_atomic_pointer_lvalues_module(&mut out);
+    native::construct_composite_atomic_pointer_lvalues_module(&mut out);
     native::split_mismatched_copy_memory_module(&mut out);
     native::lower_stencil_export_module(&mut out);
     passes::drop_unreferenced_global_variables(&mut out);
@@ -1332,9 +1411,12 @@ fn translate_sanitized_with_meta(
     datalayout: Option<layout::AirDataLayout>,
 ) -> Result<Vec<u8>, String> {
     passes::validate_kernel_dispatch_options(stage, options)?;
-    translate_sanitized_with_meta_prevalidated_carrier(
-        san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout,
-    )
+    let first = translate_sanitized_with_meta_prevalidated_carrier(
+        san_ll, stage, frag, vert, kern, entry_name, tmp, options, datalayout.clone(),
+    );
+    ray_query_inline_retry(san_ll, first, |inlined| {
+        translate_sanitized_with_meta_prevalidated_carrier(inlined, stage, frag, vert, kern, entry_name, tmp, options, datalayout)
+    })
     .map(|finished| finished.bytes)
 }
 
@@ -1822,7 +1904,55 @@ pub(crate) fn raw_buffers_first_on() -> bool {
     RAW_BUFFERS_FIRST.with(|c| c.get())
 }
 
+/// Runs one translation `f` with a parse cache: each text it parses more than once (the module as written, then again by
+/// every construction tier and by reflection) is parsed once on this thread and handed out as a clone. Emptied when `f`
+/// returns, so nothing parsed in one translation reaches the next.
+pub fn with_parse_cache<R>(f: impl FnOnce() -> R) -> R {
+    struct ClearStageMeta;
+    impl Drop for ClearStageMeta {
+        fn drop(&mut self) {
+            if !native::ir::parse_cache::is_active() {
+                STAGE_META.with(|cache| cache.borrow_mut().clear());
+            }
+        }
+    }
+    let _clear = ClearStageMeta;
+    let _scope = native::ir::parse_cache::ParseScope::enter();
+    f()
+}
+
 pub(crate) fn argument_buffer_samplers_on() -> bool {
     ARGBUF_SAMPLERS.with(|c| c.get())
         || matches!(std::env::var("NVMTL_ARGBUF_SAMPLERS").as_deref(), Ok("1"))
+}
+
+#[cfg(test)]
+mod helper_inline_retry_tests {
+    use super::{needs_helper_inline, ray_query_inline_retry};
+
+    #[test]
+    fn the_three_refusals_that_cannot_cross_a_call_retry() {
+        assert!(needs_helper_inline("ray query: the acceleration structure operand %1 has no definition in the entry function"));
+        assert!(needs_helper_inline("native emitter: owned SampledImage image, sampler, and result types are inconsistent"));
+        assert!(needs_helper_inline(
+            "native emitter: owned InBoundsAccessChain violates its access-chain contract: base %3 has type %7 (TypeInt 64 0), which is not a pointer type"
+        ));
+    }
+
+    #[test]
+    fn negative_control_other_refusals_do_not_retry() {
+        assert!(!needs_helper_inline("native emitter: owned Image image, sampler, and result types are inconsistent"));
+        assert!(!needs_helper_inline("ray query: the acceleration structure root %4 is not a StorageBuffer parameter"));
+        assert!(!needs_helper_inline("violates its access-chain contract: the index path leaves the type"));
+        let first: Result<u8, String> = Err("some other refusal".into());
+        let out = ray_query_inline_retry("define void @k() {\n  ret void\n}\n", first, |_| Ok(1));
+        assert_eq!(out, Err("some other refusal".into()));
+    }
+
+    #[test]
+    fn a_module_the_inliner_cannot_change_keeps_the_first_refusal() {
+        let first: Result<u8, String> = Err("ray query: the acceleration structure operand %1 has no definition".into());
+        let out = ray_query_inline_retry("define void @k() {\n  ret void\n}\n", first, |_| Ok(1));
+        assert!(out.is_err(), "nothing to inline: no second attempt");
+    }
 }
