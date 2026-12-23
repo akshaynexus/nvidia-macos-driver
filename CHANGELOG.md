@@ -1,5 +1,337 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Metal through ANGLE is turned on for every Chromium-based browser, Electron app and CEF host, and any app that ships ANGLE itself, found by what the app bundle holds (Chromium's GPU helper app, or ANGLE's own library) instead of by a list of app names. Opera, Arc, Vivaldi and any other Chromium-based app are covered without being named. `NVMTL_ANGLE_METAL=1` and `=0` still override it.
+
+### Fixed
+- The pointer has the right size on a scaled (HiDPI) desktop: the hardware cursor's image is now resized with the desktop. On a 4K display set to look like 2560x1440 it was a third too large (#759).
+
+## 3.4.1
+
+### Fixed
+- The 1401 Mac app adds a missing experimental GPU driver to the EFI itself, and puts AMFIPass.kext after Lilu.kext, instead of stopping. The driver itself is unchanged from 3.4.
+
+## 3.4
+
+### Fixed
+- Metal plugin: Messages and other apps that load many Objective-C classes no longer crash at launch. The plugin no longer lists every class in the process, and its class check reads the class pointer safely (#708).
+- A Kepler or Maxwell/Pascal card refused by the installer is told which 1401 kit fits it.
+- The uninstaller logs whether the app or the boot-menu tool started the removal.
+- The video encoder library is named @rpath/libnvencvt.dylib; the 3.3 build carried a build folder in it.
+- Legacy kits are archived as root:wheel.
+- Navi 22/24 kit: firmware comes from NullMoth's mirror first, checked by SHA-256, with GitLab as the fallback.
+- AMD's firmware licence ships with the driver (licenses/AMD-amdgpu-firmware-LICENSE.txt) for the kits that download amdgpu firmware.
+
+## 3.3
+
+### New
+- Local AI: the driver bundles Hackintosh-cuda by GeekAudio (https://github.com/GeekAudio/Hackintosh-cuda, https://github.com/GeekAudio), llama.cpp on the GPU through CUDA over NVK, with his permission and credit. RTX 5060, Qwen3-8B Q4_K_M: about 75 tokens/s, about 140 with a speculative drafter, over 400 when editing code.
+- AMD RDNA 2 integrated graphics (Ryzen 6000 / 7000 / 9000 APUs), EXPERIMENTAL bring-up: package/rdna2igpu builds RDNA2iGPU, a Lilu plug-in for Apple's own RDNA 2 driver; off unless started with -nmrdna2igpu, with its own SMU 13 power layer (ported from AMD's MIT-licensed amdgpu) since Apple's driver has none (docs/RDNA2-IGPU.md).
+- AMD Vega integrated graphics (Ryzen 2000-5000 APUs), EXPERIMENTAL: package/vegaapu builds NMVegaAPU, a Lilu plug-in that lets Apple's own Vega driver run the APU for Metal (display stays on the firmware framebuffer for now); off unless started with -nmvegaapu (docs/VEGA-APU.md). Testers wanted.
+- AMD RDNA 3 cards (RX 7000 / Pro W7000), EXPERIMENTAL bring-up: package/rdna3 builds the RX4Darwin driver (BSD-3) with an RDNA 3 port applied (per-IP firmware, GC 11 register map, DCN 3.2 boot display); it stays read-only unless started with rdna3-bringup (docs/RDNA3.md). Testers with an RX 7000 card wanted.
+- AMD Navi 22 / 24 cards on macOS 26 (RX 6700 / 6750, RX 6400 / 6500), EXPERIMENTAL: package/navi2x builds Navi2xEnabler, a Lilu plug-in that lets Apple's own RDNA 2 driver run these chips with their own Linux firmware (docs/NAVI22-24.md). Not yet run on a card; testers wanted.
+- AMD GCN 1-3 cards on macOS 26 (Radeon HD 7000, R7 / R9 200 and 300, FirePro of those chips), EXPERIMENTAL: package/amdgcn rebuilds Apple's own macOS 12 GCN drivers from Apple's installer on your Mac and installs them under /Library beside macOS 26's own AMD drivers (docs/AMD-GCN.md). Testers with a GCN card wanted.
+- Kepler cards on macOS 26 (GTX 600 / 700, GT 710 / 730), EXPERIMENTAL: package/kepler rebuilds Apple's own macOS 11 Kepler drivers and the Metal 3802 compiler from Apple's installers on your Mac and installs them under /Library (docs/KEPLER.md). Testers with a Kepler card wanted.
+
+- macOS 26 can keep code signing switched on. NMTrust, a small Lilu plug-in, lets only the driver's own files, in the
+  driver's own folders, through macOS's library check; every other file is checked as on any Mac. The installer lists
+  the driver's files by their code-directory hash in NMTrustList, built into the auxiliary kernel collection. The 1401
+  app switches code signing on only after NMTrust has shown it works on that Mac (SECURITY.md).
+- Maxwell and Pascal cards (GTX 900 / 1000), EXPERIMENTAL: NVIDIA's resource manager from its web driver with the
+  NVRMLegacy bridge, an NVK path for Kepler, Maxwell and Pascal, and an optional accelerator and Metal plugin
+  (docs/MAXWELL-PASCAL.md). Testers wanted.
+- Intel HD 4000, Haswell and Broadwell graphics on macOS 26, EXPERIMENTAL: package/inteligpu rebuilds Apple's macOS 12
+  drivers from Apple's installer on your Mac. Sandy Bridge (HD 2000 / 3000): package/snb, from Apple's 10.13.6 drivers.
+- Rocket Lake (UHD 730 / 750), EXPERIMENTAL: a WhateverXe 0.8.7 port, opt-in with -wex-rkl.
+- The older-card kits take only the files they need from Apple's installers and need no developer tools on the Mac.
+- NVK: a nouveau back end for cards NVIDIA's resource manager does not drive (Volta and others), off by default.
+- Each NVIDIA card records what the driver decided about it (accepted, started, refused, off), for the first-login report.
+
+### Fixes
+- CUDA modules with more than 4,096 ELF sections (llama.cpp's sm_120 backend has 5,193) load.
+- A CUDA launch using 64 KiB or more of shared memory no longer wraps to a tiny size; a request above the largest SM configuration is refused instead of stopping the application.
+- Static CUDA kernels in nvcc-built modules are found.
+- Back-to-back CUDA kernels chain on the GPU instead of waiting for idle between them (small kernels 3.1 µs to about 1.7 µs). NVK_CUBIN_GDQ=0 restores the old path.
+- The installer stops with a plain message when System Integrity Protection protects the driver's folders, instead of
+  failing part-way.
+- A driver install or removal no longer drops another driver's kexts from the auxiliary kernel collection (an older-card
+  kit's drivers carry Apple identifiers, which a folder-only build left out); removal no longer stops on other NullMoth
+  kexts.
+- The package's helper scripts come from this release: 3.2 shipped an earlier fw_fetch.sh without the download progress,
+  resume and offline lookup of #598.
+- Local AI is staged during the install and set up for your account after the restart, so a slow GPU test can no longer
+  hold the install.
+- Older-card kits undo a placement that fails part-way, report a removal macOS refused, and keep what they replaced
+  outside /Library/Extensions.
+- HDMI / DisplayPort audio with one external display and no ELD takes the codec pin that reports a display.
+- NVRM takes its own match category, so another display driver can no longer win the card and leave NVRM unprobed.
+- Security: an ordinary process can pin only a bounded number of pages; the escape buffer is capped at NVIDIA's 16 KiB;
+  a surface share may name only an RM client the caller allocated; the whole-BAR VRAM range, the AGDC object pointers and
+  accelerator completion marks are only for root and the window server; NVRMLegacy opens GPU channels only for root and
+  the window server; surface import cookies are random; release logs refuse hard links and files another account owns;
+  vulkan-for-apps.sh stages in a root-only folder.
+
+## 3.2
+
+### Fixes
+- World of Warcraft's fragment shaders were refused whole (#593): center interpolation now lowers to a plain read of the input.
+- Photoshop crashing in the shader pipeline (#687): libraries go through the in-process LLVM reader one at a time.
+- 10-bit and HDR10 output: the timing range offers 10 bits per channel when 30-bit scanout or HDR10 is on (it said 8 only), and is published again when the display's EDID arrives (#30, #609).
+- A host-memory import that is refused now names the error, the alignment it needed and the page offset (#667).
+- Hardware encoding on RTX 40 cards that could not open the first encoder engine now opens the other one (#550).
+- A display that stayed dark after sleep: a wake the display stack refuses while it is still resuming is tried again (250 ms up to 2 s apart, at most 8 times).
+- A display connected after a start that found none now brings the display stack up (#288).
+- The 180-degree rotation setting works (#584, from community PR #681).
+- A scaled (HiDPI) desktop is offered on the panel's own full raster, not on whatever mode the firmware started it in (#535).
+- Cards with a small BAR1 (256 MB or 64 MB) keep room for surfaces: the scanout reserve follows the BAR1 size and the number of connected displays (#602, #364, #462, #489).
+- The GPU going idle (RTD3): only clients that really use the GPU keep it powered (#672), and the log says what keeps it on.
+- Programs that use stencil export no longer fail to compile when the stencil lowering cannot handle a shader (#193).
+- Remote-desktop clients missing keyframes (#388): a keyframe no longer carries the "not sync" mark, as Apple's encoders write it.
+- The accelerator can no longer flood the kernel log: 200 lines a second at most, with a count of what was dropped (`-nvaccelverbose` lifts it, #382).
+- A display with modes above 60 Hz starts at its preferred rate; `nvfbhz=N` picks another start rate (#93).
+- Starting a PC with a card whose BAR1 moves could freeze with the verbose screen on: the console is switched off and the card's other functions are let finish before the move, and everything is restored on every way out.
+- The display driver could crash at start on some machines (a large stack frame on the start-up thread); its rate tables moved off the stack.
+- WindowServer could be stopped by its watchdog while shaders warmed up: queued sets are translated by two workers, and a program that needs a set nobody started translates it at once.
+- High-refresh displays (165 and 240 Hz) lost half a frame waiting for the flip latch: the wait is deferred from 143 Hz up (#424, #603, #300); `debug.nvrmfb_flip_latch_auto=0` restores the old wait.
+- DDC (monitor brightness and input control) works: the I2C bus carries the interface id macOS needs (#594, from community PR #596).
+- The uninstaller removes the guard logs and the remaining helper files after a successful removal.
+- The documentation no longer tells you to force ResizeGpuBars 13 / ResizeAppleGpuBars -1, which froze machines whose firmware gives a 32 GB BAR1 (#93).
+
+### New, opt-in
+- `nvrmbar1grow=1`: lets an MXM card whose BAR1 must grow use the fallback range (#489).
+- `nvfbderived=1`: high-refresh panels also offer half and quarter rates of their high modes (#478).
+- `NVRM_610_BOOST=apps`: applications keep the GPU boost, the compositor does not, so a laptop panel idles at a low power state (#685).
+- `NVENCVT_BLACKWELL_AV1DEC=1`: hardware AV1 and VP9 decoding on RTX 50 cards, with correct edge padding (#630).
+- `package/install.sh --audio-only`: installs only the HDMI/DisplayPort and HD Audio driver, on a PC with no NVIDIA card or no wish for the GPU driver.
+
+### Security
+- Programs that are not root or WindowServer can no longer map the GPU's register space (`nvrmbarmap=0` logs and allows).
+- Pinned-memory requests are capped and logged, buffers passed through the escape interface are checked, and card details are given only to privileged callers.
+- The release shader translator runs no external program and refuses raw bitcode; a translation that fails returns an error instead of stopping the caller.
+- A development build of the Metal plugin cannot be installed: the package and the installer refuse it, and release builds hold none of the debug request files.
+
+### Diagnostics
+- BAR1 refusals are counted by kind (budget, fragmentation, resource manager), surface grant ranges are recorded, and the boot hold logs its uptime.
+
+## 3.1
+
+### Fixes
+- The lock screen and login window crashing in a loop (SecurityAgent or loginwindow, "Floating point exception" in VFX, #624 #569): the user picture is drawn by VFX, and nine of its ray-tracing kernels could not be built, so VFX divided by the thread count of a pipeline that did not exist. The shader translator now follows a value a shader keeps in a local structure and reads back in a helper (VFX keeps its acceleration structure that way), and returns of textures and pointers from helpers. Every compute kernel in VFX now builds (312 of 312; 3.0 built 249 and refused 27), and eight VFX fragment shaders that were refused build too.
+- The shader compiler stopped with "Internal compiler error in NAK" on some large kernels: a memory read wider than its alignment reached the last compiler stage. It is split into reads the hardware accepts.
+- The accelerator and the display driver refused to start, without a word, on the second start after a failed one, while the GPU itself was up (#633). Every driver now gets the same answer from the boot guard for the whole start.
+- Installing with no internet: the installer finds NVIDIA's driver package (the GPU firmware's source) in Downloads, on the Desktop, in /Users/Shared, or on a USB stick such as the 1401 stick, and a download that stops is continued instead of restarted (#644 #639).
+- The 1401 Mac app sitting on "installing" with nothing moving (#598): the 550 MB NVIDIA package download now prints its progress.
+- The Ryzen laptop power profile never applied (#590 #631): its helper was linked without the identifier macOS 26 requires and was refused at every start.
+
+## 3.0
+
+### Fixes
+- Processes that lost the GPU right after login on 2.9 (transparent Dock, icons that went missing, a lock screen that crashed in a loop, apps that crashed at launch): the GPU could read a small command before the driver's write of it was visible to it and stopped the process's channel. The memory those commands are written to is no longer cached by the GPU.
+- System Settings > Displays hanging for seconds when it opens (#567): a search of the shader text ran on every call; its answer is kept.
+- Apps built with an old SDK that crashed at launch on the NVIDIA device (Canon CaptureOnTouch #571, OpenCore Configurator #545): the system version they are told ("10.16") is read correctly, and a refused device no longer crashes the app.
+- Camera previews that stayed black (Photo Booth #568): 4:2:2 video textures are on by default, as on Apple's drivers (`NVMTL_YUV422=0` turns them off), and a per-frame shader scan is kept instead of repeated.
+- WindowServer spending time in the kernel while a video plays (#566): a surface is marked once per commit instead of once per texture per pass.
+- A shutdown or restart that hung: a GPU usage reading that does not come back stops the once-a-second sampler.
+- A buffer is never copied into a multisample image; the request is refused and named in the log.
+- A monitor that came up as a 1920x1080 television after some restarts, with its own resolutions missing until a cold start: the memory a display scans out of no longer depends on the first identification the monitor sends.
+- The uninstaller also removes the hybrid laptop panel drivers.
+
+### Experimental: older macOS releases
+- Driver kits for macOS 14 Sonoma down to Mac OS X 10.7 Lion, one per release, each compiled for that release and linked with that release's own kernel linker. None has been run on a card.
+- `install-legacy.sh` in each kit checks the kit, test-links it against the running system and prepares the GPU firmware before it changes anything. The display driver starts on `nvfb=1`; the accelerator stays off until `nvaccel=1` is added.
+
+## 2.9
+
+2.9 is the last 2.x release for macOS 15 Sequoia and macOS 26 Tahoe. It carries every fix we had for both systems, on GTX 16 and RTX 20, 30, 40, and 50 cards, plus a large set of new features. New features that have not been proven on enough hardware are **off by default** and listed under "Experimental" below: you switch them on one at a time from the 1401 Mac app.
+
+Update from the 1401 Mac app, or download the package below. Restart after installing.
+
+### Fixes
+
+#### Login, desktop, and stability
+- Login window on macOS 26 that showed a black screen with only a cursor: the login window's 10-bit frames now reach the panel.
+- WindowServer hang after display sleep: a frame with nowhere to go is dropped instead of switching the asynchronous swap off (#470, #353).
+- After a GPU loss, apps get a proper "device removed" error instead of a nil command buffer that made WindowServer abort. The log names the cause.
+- Login hangs while shaders translate: Core Animation shader variants translate about three times faster (1.6 s to 0.48 s each), new libraries translate in the background once, and recorded variants are warmed into the cache before they are asked for.
+- WindowServer keeps its shader cache across restarts (the cache folder is now chosen by a real write, so a sandboxed WindowServer no longer loses it). Settings panes open faster.
+- Shader cache entries prove they are whole before they are used.
+- Boot guard: the start counter is saved on every change, so a start that panics still counts (#529), and a WindowServer that keeps dying no longer counts as a good desktop.
+- A failed mode set at boot no longer kills the framebuffer.
+- A stuck GSP fails its call at the first timeout instead of holding the system.
+- A texture that owns a view of its image is never moved between memory homes.
+- Static samplers are created on the shader's own device (PR #530).
+
+#### Boot, BAR1, and shutdown
+- **Shutdown and restart**: the GPU is quiesced and the BAR layout is handed back to firmware at power-off and restart. This is aimed at the boards that would not POST after a macOS shutdown (#488) and at shutdowns that hung on the last frame.
+- BAR1 placement is clipped to the limit macOS can map (Legion and other laptops whose BAR1 landed above it), and apertures are staged before any PCI write.
+- A BAR missing from the device's memory list is recovered from assigned-addresses or the BAR register (boards without Above 4G / Resizable BAR, #344, #346).
+- A firmware BAR1 above 8 GB is resized to 8 GB (16 GB BAR1 stalls, #23, #105, #155). A BAR1 that must grow past 4 GB is placed from the fallback range when other devices already sit above 4 GB.
+- The headless deadline starts after the settle delay, and the boot hold is released when no connector has a display (hybrid laptops with the panel on the integrated GPU waited 40 s, #516).
+- Bus mastering that firmware leaves on is switched off until the card is started.
+- A card the model table lacks is named from its GPU profile instead of showing only a PCI id.
+- A40 and L40 added to the device table. The table is checked against NVIDIA's 620.70.06 list.
+- Small BAR1 windows: surface requests are rounded to size classes to reduce fragmentation.
+- One user-client connection can carry many CPU mappings, which removes a per-mapping connection cost.
+
+#### Displays
+- 240 Hz, 300 Hz, and faster internal panels that were black above 60 Hz: the timing range now reaches 2.7 GHz pixel clock and 540 Hz (#429).
+- HiDPI at high refresh: the highest refresh rates are kept when macOS lists more timings than fit (180 Hz HiDPI modes, #359), and the head-scaler limit is learned instead of assumed (#360).
+- Derived half and quarter refresh rates for 240 Hz and faster panels (#478).
+- 4K over DisplayPort-to-HDMI adapters: hardware YUV 4:2:0 for modes RGB cannot carry (general port of PR #459).
+- DSC decisions follow the connector's own limit (DisplayPort versus HDMI), which fixes dual-screen flicker on some cards (#77).
+- Two identical monitors each get their own registry location, so their colour profiles and identities no longer merge (#509).
+- Login-window gamma is applied before login (#413).
+- Hot-plug after a boot with no display attached now reaches the idle display ports (#288). A boot that finds no display looks again, 6 times, 3 s apart (#88).
+- Mode changes wait a bounded time for the display gate instead of hanging in the kernel.
+- Laptop brightness: a start-up request for full brightness no longer overwrites your saved level (#525). Internal panels with no registered backlight get eDP backlight control over DPCD.
+- Rotated displays can offer other resolutions (`nvfbrotscale=1`, #138).
+- EDID override files and smaller boot rasters are supported (idea from PR #468).
+
+#### Video
+- Hardware video encode on RTX 40 (Ada) and RTX 30 (Ampere): NVENC registers on those cards, and in the system decode service. VP9 and AV1 decode added (vendored mickys/nvenc 0.9.5, MIT).
+- FFmpeg and other clients that ask for low-latency rate control are accepted (#275).
+- Screen Sharing high-performance mode: the encoders and decoders answer the pixel-rate questions the Screen Sharing host and viewer ask.
+- HEVC Main 4:4:4 profiles are named for clients that request them (opt-in).
+- Hostile-stream fixes in the HEVC, H.264, and AV1 parsers, found by fuzzing.
+
+#### Audio
+- HDMI and DisplayPort volume and mute for display audio (opt-in `nmhdavol=1`, #501).
+- The audio driver is built from the repository's own sources at release, with its pin table.
+
+#### Apps and shaders
+- Roblox and Photoshop compute shaders built with the newest Metal toolchain were refused: the translator now accepts the extra operand AIR 2.9 adds to atomics.
+- Apps that build render shaders at start-up and then opened no document (#511): program-scope sampler tables are lowered.
+- WebGL terminals that drew no text: texture and sampler reads are kept.
+- DaVinci Resolve viewer shader: vectors loaded from struct-wrapped scalar arrays.
+- Samplers chosen by a condition or an index are sampled per candidate instead of refused.
+- Compute pipelines honour the stage-input descriptor (strides, offsets, formats).
+- Pull-model interpolation (`interpolant<T>`), nested argument encoders, threadgroup vector arrays indexed as scalars, pointer-select comparisons.
+- OpenGL: binding a texture or sampler no longer formats a string on every draw (#531).
+- Compute kernels that write through unaligned buffer offsets get their bytes back (#498, opt-in).
+- The accelerator publishes the revision and renderer id fields Apple's accelerators publish (#384, #379).
+- Device capability answers (vertex amplification count, 32-bit float filtering, MSAA, texture LOD and others) are decided from what the Vulkan device really reports.
+
+#### Power
+- The GPU is boosted per burst of work instead of for the whole life of every app, so it can drop to its idle state between bursts (#522, #500, #314).
+- Kernel logging is quieter: per-frame, per-query, and per-client lines appear only when asked for.
+
+### New features
+- **NVIDIA 620.70.06 base with a reproducible patch chain**: the kernel parts are built from NVIDIA's pristine open source release with every patch applied by the build, and the build refuses any other tree.
+- **NVK on Mesa 26.3.0-rc3.**
+- **Frame-rate limiter** per application (`NVMTL_FPS_LIMIT`), and your per-application list survives updates.
+- **Driver settings** window in the 1401 Mac app: one catalogue of display and performance settings, with your card's PCIe link and BAR facts. Every change is confirmed.
+- **Game Mode** (NullMoth's own): a full-screen game in front raises its own GPU priority and lowers background GPU work; everything is restored when you leave. Off by default, with a menu-bar indicator.
+- **Colour controls**: output depth, format, range, and vibrance.
+- **Metal features**: Metal 4 counter heaps, GPU-written indirect command buffer ranges, nested argument encoders, GBGR422/BGRG422 textures, framebuffer-fetch emulation for colour-reading pipelines.
+- **Vulkan for apps** (opt-in): a Khronos loader built from pinned source, so applications can use the driver's Vulkan directly, including windows through `VK_EXT_metal_surface`.
+- **Tools**: `nvmtl-smi` (read-only GPU report), `nvmtl_gpus` (cards, link speed, driver state), `nullmoth_settings` (safe settings editor), `nvmtl-boost` (run-time boost switch).
+- **Fan speeds on every desktop**: 1401 gives AMD desktops SMCSuperIO too, with VirtualSMC and its sensor plugins built from source.
+- **Ryzen laptops**: an optional power-limit profile (pinned, verified RyzenAdj build with a root-only kernel helper).
+- **iPhone and iPad apps**: the Mac app's ARM apps page can take an unencrypted `.ipa` and turn it into a Mac app.
+
+### Experimental (off by default)
+The 1401 Mac app has a new pane, **Experimental drivers and features**, with a switch per item and Select all / Deselect all. The 1401 builder now places NullMoth's own EFI drivers that fit your PC into the EFI switched off, and this pane turns each one on or off. Please report what works.
+
+- HDR10 and 30-bit output (`nvfbhdr=1`, `nvfb10bit=1`), variable refresh rate (`nvfbvrr=1`).
+- Hardware ray tracing on the RT cores (`NVK_HWRT_QUERY=1`), including an 8-wide encoder and curve geometry.
+- Hybrid laptops: render on NVIDIA and present on the integrated GPU's panel (Intel and AMD panel drivers, `nmhybrid`), per-app GPU policy.
+- Idle GPU deep sleep on laptops (`nvrtd3=1`) and idle PCIe link power saving (`nvrmaspm=1`).
+- Notebook power budget (`nvrmtgp=1`), power cap.
+- Keyboard backlight for ASUS, Lenovo, Dell, and MSI laptops (`nmkbl=1`).
+- Display audio volume (`nmhdavol=1`).
+- DDC/CI monitor control (`nvrmfbddc=1`), surround (several displays as one, `nvfbsurround`), hot-plug polling for cards that send no display-change event (`nvfbhotplugpoll`), keep the frame on screen across mode changes (`nvfbkeepfront=1`).
+- Multi-GPU: one card per process (`nvmultigpu=1`).
+- Sparse textures, tile shading, vertex amplification, GPU-encoded indirect command buffers, 4:2:2 video textures, one-module function constants.
+- Full shutdown of the resource manager at power-off (`nvrmshutdown=full`).
+- Driver off on a Resizable BAR card with the firmware screen kept (`nvoffbar=1`).
+- H.264 hardware decode in the system decode service on RTX 50 (green video in Safari; opt-in while we test it).
+
+### Security
+- A user client's token table grows as needed instead of pinning about 1.8 GB of kernel memory on first use.
+- A use-after-free window in the accelerator's page-off wait is closed.
+- DisplayPort AUX and EDID writes from user space are range-checked.
+- Every file the driver writes under a fixed name is created without following links. Diagnostic switch files in `/tmp` count only when root made them.
+- The GPU policy file and the experimental-driver source folder are honoured only when root owns them and nobody else can write them.
+- The 1401 Mac app's root actions resolve their package against the app's own pinned list, never from the page.
+- Firmware calls added in 2.9 check their own opt-in where they are made.
+
+### Package and licensing
+- NVIDIA's GSP firmware is no longer shipped. The installer fetches it from NVIDIA's own driver package (pinned SHA-256), and a 1401 stick carries that package for offline installs.
+- The package no longer contains any third-party closed compiler components. Shader decoding uses NullMoth's own out-of-process decoder built from upstream LLVM.
+- Every file in the package is listed in `SHA256SUMS`; the installer and the release gate refuse an unlisted file. Every program and library is signed.
+- Licence texts and NOTICE credits added for every component and every community idea used. `docs/PROVENANCE.md` says what ships, from where, and under which licence.
+- All compiler warnings fixed across kexts, plugin, translator, NVK, and apps, and every build stops if warnings rise.
+
+### 1401 (Mac and Windows apps)
+- Arrow Lake: a corrected MADT when firmware lists only x2APIC processors (#252, #64); extra processor devices hidden on HX laptops (#141, #110).
+- AMD laptops: ALIB fix built per machine, 0xFF000000 MMIO whitelist, SSDT-PLUG tables off, relocation block when the installer needs it.
+- DSDT repair: each deferred Scope is guarded, so macOS no longer drops the whole DSDT on some Lenovo and Dell laptops.
+- Coffee Lake-H laptops: the firmware page every reported panic named is reserved (#328, #451).
+- Resizable BAR: an installed EFI never resizes the GPU window above 8 GB, and the BIOS guide no longer contradicts itself.
+- VMD and unusable internal drives are planned for (BIOS path per maker, reversible Windows preparation, external-drive option) instead of stopping the build.
+- Full macOS installer option (verified, resumable download) for PCs where the online Recovery install fails. Finish a new macOS 26 install from Recovery when setup cannot draw (#86).
+- Apple ID: every PCI Ethernet controller is marked built-in so it is en0.
+- USB map import (your own UTBMap.kext), new serial, own recovery image, and own config.plist options.
+- After a macOS update that left the driver parked, the Mac app says so (#484), retries the kernel collection build, and turns the driver back on.
+- Updates keep your hidden auxiliary boot entries (#371). Vault is set to Optional (#153).
+- Send logs: no more hang on "Waiting for your Mac password" (#369, #373, #525); flicker samples, display traces, WindowServer watchdog samples, and failed shaders are included; a per-frame log line can no longer fill the kernel log (#16).
+- Clearer stops in the writer: antivirus removing built files, Windows "Access is denied" on the stick, Apple download failures, installer download errors.
+- Stick logs name the board and CPU. The first-login report says whether the accelerator offered its Metal plugin.
+- Intel Xe support updated (WhateverXe 0.8.0, 60 GPU ids). Community drivers reviewed against their licences.
+- AMD/Intel side: H.264 and HEVC decode through Vulkan video where macOS has no hardware decoder, Mesa 26.3.0-rc3.
+
+### Known limits
+- Pre-GTX 16 cards (Maxwell, Pascal, Volta, Kepler) are not supported; the installer says so.
+- Experimental items are unproven across cards. Turn on one at a time.
+- Cyberpunk 2077 interior lighting on first launch is unchanged from 2.8.
+
+Thanks to WatchAndyTW (DaVinci Resolve viewer shader), backdash756 (YUV 4:2:0 over DisplayPort-to-HDMI, PR #459), GeekAudio (BAR1 placement, EDID overrides), and steve12311 (static samplers, PR #530), and to everyone who sent logs, issues, and pull requests. Donations help keep this going.
+
+## 2.8.1
+
+- Updates no longer fail when GitHub's downloads are down. The Mac app now falls back to a copy of each release on nullmothsystems.com when a GitHub download fails, for both driver updates and its own updates. 1401 for Windows does the same for the driver package it puts on the stick. Every file is checked against the release's SHA-256 list and the NullMoth release signature, wherever it came from, and a file that differs by one byte is refused.
+- The driver itself is unchanged from 2.8 (same kernel extensions, Metal plugin and Vulkan driver); only its version number moves so the app and the driver keep the same version.
+
+## 2.8
+
+- NVIDIA 620: the kernel driver now runs NVIDIA's 620.70.06 open kernel modules (was 615.78.08) with their GPU firmware. Two new cards come with it: RTX PRO 5500 Blackwell and RTX Spark N1X (249 device ids in all).
+- NVIDIA 620: the CPU mapping hardening from 2.7.2 is carried over to 620's new mapping model. A system-memory mapping is now limited to the length the driver validated, tied to that mapping and its list, and a re-bind or close can no longer leave a mapping behind.
+- NVIDIA 620: the display driver leaves the colour format to NVIDIA's modesetting, so a display mode that offers only YCbCr no longer comes up black.
+- If /Library is not mounted yet when the driver starts, it loads its GPU firmware from a fallback copy.
+- DLSS 4 / 4.5 (optional, RTX 20 series and newer): DLSS Super Resolution runs behind the MetalFX temporal upscaler, so a Mac game that uses MetalFX upscaling gets DLSS on an NVIDIA card. DLSS Frame Generation runs behind the MetalFX frame interpolator and takes its sizes and the game's real motion vectors from the upscaler the game attached. DLSS Ray Reconstruction runs behind the MetalFX denoised upscaler on macOS 26.
+- DLSS files: the package carries no NVIDIA DLSS code. With the optional step on, the installer downloads NVIDIA's own files on your Mac, refuses any file whose SHA-256 differs from the pinned one, and compiles the DLSS GPU kernels for your card (about two minutes). Run it with `sudo env NULLMOTH_DLSS=1 ./install.sh`. RTX 20, 30, 40 and 50 series cards are covered. DLSS never runs inside WindowServer, and its data stays in a private per-user folder.
+- Metal 4: command queues, command buffers, encoders, argument tables and the Metal 4 compiler work over the driver's Metal 3 objects, and the device reports the Metal 4 GPU family. MetalFX's Metal 4 upscaler and frame interpolator are served by DLSS.
+- Games with ray tracing and frame generation no longer run out of video memory and crash: large automatic heaps (256 MB and up) get memory in 64 MB pieces as they are used instead of all at once. A 2 GB heap the game had made held 22 KB of data.
+- Freezes in long game sessions are gone: freeing or reusing an image no longer scans every image the app ever made (hash index).
+- A texture copy between two size-compatible formats is performed, as Metal allows, instead of being refused.
+- Drawing into an attachment whose channel order differs from the pipeline's (BGRA into RGBA) works the way it does on Apple GPUs.
+- Resources in a heap stay alive until the GPU work that uses them has finished.
+- Less CPU time per draw: parallel render encoders record strided vertex buffers and heaps directly, and a buffer's GPU address is returned without a lock when it is already known.
+- Fewer stalls: the Vulkan layer carves command memory from shared 1 MB slabs and reuses it across command pools instead of opening a kernel connection per pool.
+- Ray tracing in Cyberpunk 2077: the game offers ray tracing only when the reported working set is above 6145 MB. On a card with at least 7.2 GB of memory the driver answers 6200 MB while ray tracing is available; a smaller card keeps its own answer, so it is never told it holds more than it has.
+- Cyberpunk 2077 (ARM apps translation) is told macOS 27 so it offers MetalFX frame generation, which the driver provides on macOS 15 and 26. Measured on an RTX 5060 at 1080p, all ray tracing on, DLSS upscaling and frame generation: 85.84 fps average, 68.18 fps minimum (was a crash, or about 47 fps without ray tracing in 2.7.2). Geekbench 7 Metal on the same card: 116,053.
+- Shaders: an atomic on an unindexed local array works, and translation is faster (each shader is parsed once).
+- Managed no-copy buffers of every size get a copy in video memory.
+- OpenGL: the uniform buffer reads its slot through the handle check.
+- If Cyberpunk 2077 had ray tracing or frame generation greyed out or off before, turn Ray Tracing and Frame Generation back on once in its graphics settings: the game remembers its own earlier answer.
+- Known issue: some interiors in Cyberpunk 2077 can render too bright on the first launch after a restart. Quit and launch again. A fix is planned for 2.8.1.
+
+## 2.7.2
+
+- Apps built for macOS 26 that read a pipeline's required threadgroup size no longer quit with an "unrecognized selector" error. Compute pipelines report the size they were created with, and a required size also sets the pipeline's maximum threads per threadgroup.
+- The depth bounds test works. Before, setting depth bounds on a render encoder did nothing, so pixels that should have been skipped were drawn. Pixels are now skipped when the depth already stored in the depth attachment is outside the bounds, as on Apple GPUs.
+- Texture views can be made from a texture view descriptor (macOS 26), with a pixel format, mip levels, slices, and a swizzle.
+- Setting a colour attachment map on a Metal 3 render encoder no longer stops the app. As on Apple GPUs, the map has no effect on a Metal 3 pipeline.
+- Fragment barycentrics are reported only on GPUs whose Vulkan driver provides them, so an app never builds a pipeline the GPU cannot run. On AMD GCN 3 and 4 the Vulkan driver now uses half-precision arithmetic where the hardware has it.
+- The 2.x driver is built for macOS 15 and macOS 26. On any other macOS version it creates no Metal device.
+- AMD and Intel GPU driver (test program, opt-in): AMD GPUs no longer stop at start-up after "register mmio size" (a PCI bridge lookup could loop forever). Safe start-up for RDNA 2, 3 and 3.5, GCN 1 to 3, Polaris cards macOS has no driver for, and Vega APUs. AMD GPUs that Apple's own drivers already run are left alone.
+- Security: fixed races in the NVIDIA kernel driver that let a logged-in user crash the Mac or corrupt kernel memory by binding, mapping, and closing GPU connections at the same time.
+- Security: the display driver no longer publishes kernel addresses where any app can read them.
+- Security: GPU profiling and channel priority now need an administrator. They were open to every user.
+- Security: a setuid or root process ignores the driver's environment settings, and a release build only loads a library named by one from a root-only folder.
+
 ## 2.7.1
 
 - OpenGL apps: setting the same render pipeline again inside an open render pass is skipped, so draw-heavy OpenGL apps spend less CPU per draw.

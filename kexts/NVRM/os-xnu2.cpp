@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "nv-xnu.h"
@@ -26,12 +26,20 @@
 // The firmware moved out of /Users/Shared, which every user can write: the kernel reads these images and
 // the card runs them. /Library/NullMoth is where the installer already keeps the cached accelerators
 // root-owned and not group- or world-writable.
-#define NV_XNU_FW_DIR "/Library/NullMoth/nvfw/nvidia/615.78.08/"
-// The largest image we ship is the Ampere ucodes at 58 MB (615.78.08, measured); the cap only has to be generous.
+// NVIDIA's GSP firmware must be the exact release the RM was built from; this directory names it (the package ships
+// nvfw/nvidia/<version>/, and older versions stay beside it for a rollback).
+#define NV_XNU_FW_DIR "/Library/NullMoth/nvfw/nvidia/620.70.06/"
+// Fallback for an early start: /Library is firmlinked to the Data volume, so NV_XNU_FW_DIR does not
+// exist yet when this driver is loaded from the boot collection. /usr/share lives on the system
+// volume and is not firmlinked. Same layout underneath, so only the prefix differs. See the
+// firmlink note in nv_get_firmware.
+#define NV_XNU_FW_ALT_DIR "/usr/share/nvfw/nvidia/620.70.06/"
+// The largest image we ship is the Ampere ucodes at 56 MB (620.70.06, measured); the cap only has to be generous.
 #define NV_XNU_FW_MAX_BYTES (256u * 1024u * 1024u)
 #define NV_FIRMWARE_FOR_NAME(name) NV_XNU_FW_DIR name ".bin"
 extern "C" {
 #include "nv-firmware.h"
+#include "nvrm_caller_policy.h"
 }
 static const char *nv_xnu_fw_path(nv_firmware_type_t t, nv_firmware_chip_family_t f)
 {
@@ -50,7 +58,13 @@ static inline void nvx2_memcpy(void *d, const void *s, size_t n) { __asm__ __vol
 
 extern "C" {
 
-NvBool NV_API_CALL os_check_access(RsAccessRight accessRight) { TRC; return NV_TRUE; }
+// GPU profiling and channel priority are for administrators, as on Linux, where this answers from CAP_PERFMON and
+// CAP_SYS_NICE. RM's own kernel clients do not come through here. Any other right is refused.
+NvBool NV_API_CALL os_check_access(RsAccessRight accessRight)
+{
+    TRC;
+    return (accessRight == RS_ACCESS_PERFMON || accessRight == RS_ACCESS_NICE) ? os_is_administrator() : NV_FALSE;
+}
 NvU32  NV_API_CALL os_get_current_process_flags(void) { TRC; return 0; }
 NvBool NV_API_CALL nv_requires_dma_remap(nv_state_t *nv) { TRC; return NV_FALSE; }
 static NvU32 nv_xnu_dma_bits = 64;
@@ -404,7 +418,7 @@ struct nv_pm_ev { NvU64 t_s, phys, size, extra; NvU32 kind; };
 static nv_pm_ev nv_pm_ring[48]; static unsigned nv_pm_ring_n = 0;
 static const char *const nv_pm_kind[] = { "?", "ALIAS(first 8)", "FOREIGN-KMAP", "FREE-DEFERRED", "FREE-PINNED(leaked)",
                                           "DEVMAP-RAM-ALIASED", "DEVMAP-REFUSED", "STALE-CTX-REFUSED", "DEFERRED-RELEASED",
-                                          "MAP-OWNER-MISMATCH" };
+                                          "MAP-OWNER-MISMATCH", "BAR-MAP-UNPRIV", "PIN-CAP-REFUSED", "PIN-HALF-CAP" };
 static void nv_pm_note(NvU32 kind, NvU64 phys, NvU64 size, NvU64 extra)
 {
     NvU64 ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -412,7 +426,7 @@ static void nv_pm_note(NvU32 kind, NvU64 phys, NvU64 size, NvU64 extra)
     nv_pm_ev &e = nv_pm_ring[nv_pm_ring_n % 48]; nv_pm_ring_n++;
     e.t_s = ns / 1000000000ULL; e.phys = phys; e.size = size; e.extra = extra; e.kind = kind;
     if (nv_pm_lock) IOSimpleLockUnlock(nv_pm_lock);
-    kprintf("NVRM-xnu: PHYSMAP %s phys 0x%llx +0x%llx extra 0x%llx\n", kind < 10 ? nv_pm_kind[kind] : "?", phys, size, extra);
+    kprintf("NVRM-xnu: PHYSMAP %s phys 0x%llx +0x%llx extra 0x%llx\n", kind < 13 ? nv_pm_kind[kind] : "?", phys, size, extra);
 }
 static bool nv_pm_match(const nv_xnu_alloc *a, NvU64 start, NvU64 size, NvU64 *off)
 {
@@ -550,6 +564,28 @@ extern "C" IOMemoryDescriptor *nv_pm_ram_submd(NvU64 start, NvU64 size, int call
     return s;
 }
 extern "C" void nv_pm_dev_refused(NvU64 start, NvU64 size) { OSIncrementAtomic64((volatile SInt64 *)&nv_pm_dev_refused_n); nv_pm_note(6, start, size, 1); }
+// A device mapping beyond the framebuffer aperture (the register file) is for root and the window server only. Any other
+// caller is refused, logged and counted. Boot-arg nvrmbarmap=0 turns refusal off: the same caller is then logged and
+// allowed, which is the way back if a desktop component turns out to ask.
+static SInt64 nv_pm_bar_unpriv_n = 0;
+static SInt64 nv_upin_refused_n = 0;   // pins over the total cap (refused only with nvrmpincap=1)
+static bool nv_pm_bar_enforce_on(void)
+{
+    static int on = -1;
+    if (on < 0) { uint32_t v = 1; if (!PE_parse_boot_argn("nvrmbarmap", &v, sizeof v)) v = 1; on = (v == 0) ? 0 : 1; }
+    return on != 0;
+}
+extern "C" bool nv_pm_bar_map_admit(NvU64 start, NvU64 size, int pid)
+{
+    const uint32_t uid = (uint32_t)kauth_getuid();
+    const int inAny = nv_pm_is_gpu(start, size), inFb = nv_pm_is_gpu_fb(start, size);
+    const int priv = nvrm_uid_privileged(uid);
+    if (nvrm_bar_map_admit(inAny, inFb, priv, 0)) return true;   // not an unprivileged mapping beyond the framebuffer
+    OSIncrementAtomic64((volatile SInt64 *)&nv_pm_bar_unpriv_n);
+    nv_pm_note(10, start, size, ((NvU64)uid << 32) | (NvU32)pid);   // extra: uid in the high half, pid in the low
+    if (!nvrm_bar_map_admit(inAny, inFb, priv, nv_pm_bar_enforce_on())) { nv_pm_dev_refused(start, size); return false; }
+    return true;
+}
 extern "C" bool nv_xnu_chat(void)
 {
     if (OSIncrementAtomic64((volatile SInt64 *)&nv_pm_chat_n) < 1500) return true;
@@ -561,16 +597,16 @@ static int nv_pm_sysctl SYSCTL_HANDLER_ARGS
     const size_t cap = 8192; char *buf = (char *)IOMalloc(cap); if (!buf) return ENOMEM;
     size_t h = 0; int w;
     w = snprintf(buf, cap, "selftest %s\nkernel-alias %lld (live %lld) | FOREIGN-KMAP %lld | FREE-DEFERRED %lld (released %lld) | "
-                 "FREE-PINNED %lld (%lld KB leaked) | DEVMAP-RAM-ALIASED %lld | DEVMAP-REFUSED %lld | STALE-CTX %lld | MAP-OWNER-MISMATCH %lld | "
+                 "FREE-PINNED %lld (%lld KB leaked) | DEVMAP-RAM-ALIASED %lld | DEVMAP-REFUSED %lld | STALE-CTX %lld | MAP-OWNER-MISMATCH %lld | BAR-MAP-UNPRIV %lld | PIN-REFUSED %lld | "
                  "unlisted-free %lld | kprintf dropped %lld\nevents (%u):\n", nv_pm_selftest, nv_pm_alias_n, nv_pm_alias_live, nv_pm_foreign_n, nv_pm_deferred_n,
                  nv_pm_deferred_rel, nv_pm_pinned_n, nv_pm_pinned_bytes >> 10, nv_pm_dev_alias_n, nv_pm_dev_refused_n, nv_pm_stale_n,
-                 nv_pm_owner_mismatch_n, nv_pm_nolist_n, nv_pm_chat_dropped, nv_pm_ring_n);
+                 nv_pm_owner_mismatch_n, nv_pm_bar_unpriv_n, nv_upin_refused_n, nv_pm_nolist_n, nv_pm_chat_dropped, nv_pm_ring_n);
     if (w > 0) h = (size_t)w < cap ? (size_t)w : cap - 1;
     if (nv_pm_lock) IOSimpleLockLock(nv_pm_lock);
     unsigned n = nv_pm_ring_n < 48 ? nv_pm_ring_n : 48;
     for (unsigned i = 0; i < n && h < cap - 160; i++) {
         const nv_pm_ev &e = nv_pm_ring[(nv_pm_ring_n - n + i) % 48];
-        w = snprintf(buf + h, cap - h, "  t+%llus %s phys 0x%llx +0x%llx extra 0x%llx\n", e.t_s, e.kind < 10 ? nv_pm_kind[e.kind] : "?", e.phys, e.size, e.extra);
+        w = snprintf(buf + h, cap - h, "  t+%llus %s phys 0x%llx +0x%llx extra 0x%llx\n", e.t_s, e.kind < 13 ? nv_pm_kind[e.kind] : "?", e.phys, e.size, e.extra);
         if (w > 0) h += (size_t)w;
     }
     if (nv_pm_lock) IOSimpleLockUnlock(nv_pm_lock);
@@ -683,7 +719,7 @@ static NvU64 nv_win_pm[(0x101340000ULL - 0x101300000ULL) >> 12], nv_win_va[(0x10
 static NvU64 nv_win_stale_pm[(0x101340000ULL - 0x101300000ULL) >> 12];
 static const NvU64 kNvWinPages = (0x101340000ULL - 0x101300000ULL) >> 12;
 static uint8_t nv_wm_boot_attr[kNvWinPages];
-static NvU64   nv_wm_boot_pm[kNvWinPages], nv_wm_boot_va[kNvWinPages];
+static NvU64   nv_wm_boot_pm[kNvWinPages];
 static bool    nv_wm_boot_taken = false;
 static void nv_win_scan(void)
 {
@@ -788,7 +824,7 @@ static const char *nv_pv_arm(void)
         if (ppn >= nv_pv_last) break;
         nv_wm_boot_attr[i] = nv_pv_attr[ppn];
         nv_wm_boot_pm[i]   = *(const volatile uint64_t *)(nv_pv_head + ppn * 32 + 0x18);
-        nv_wm_boot_va[i]   = *(const volatile uint64_t *)(nv_pv_head + ppn * 32 + 0x10);
+        (void)*(const volatile uint64_t *)(nv_pv_head + ppn * 32 + 0x10);   // the VA word is still read, as before; nothing keeps it
     }
     nv_wm_boot_taken = true;
     return NULL;
@@ -1089,14 +1125,14 @@ static void nv_pv_start(void)
     kprintf("NVRM-xnu: PV-SENTINEL armed: pages 0x%x managed %llu detect-only\n", nv_pv_last, nv_pv_managed_n);
 }
 
-NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 page_size, NvBool contiguous, NvU32 cache_type,
+NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pageSize, NvBool contiguous, NvU32 cache_type,
                                      NvBool zeroed, NvBool unencrypted, NvS32 node_id, NvU64 *pte_array, void **priv_data)
 {
     NvU64 bytes = (NvU64)page_count * PAGE_SIZE;
     if (nv_xnu_chat()) kprintf("NVRM-xnu: >nv_alloc_pages count=%u page_size=0x%llx contig=%u cache=%u zeroed=%u (%llu KB)\n",
-            page_count, page_size, contiguous, cache_type, zeroed, bytes >> 10);
+            page_count, pageSize, contiguous, cache_type, zeroed, bytes >> 10);
     IOOptionBits opts = kIODirectionInOut | kIOMemoryKernelUserShared;
-    if (contiguous || page_size > PAGE_SIZE) opts |= kIOMemoryPhysicallyContiguous;
+    if (contiguous || pageSize > PAGE_SIZE) opts |= kIOMemoryPhysicallyContiguous;
     if (cache_type == NV_MEMORY_UNCACHED) opts |= kIOMapInhibitCache;
     else if (cache_type == NV_MEMORY_WRITECOMBINED) opts |= kIOMapWriteCombineCache;
     uint64_t mask = (nv_xnu_dma_bits >= 64) ? 0xFFFFFFFFFFFFF000ULL : ((1ULL << nv_xnu_dma_bits) - 1) & ~0xFFFULL;
@@ -1104,7 +1140,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     // the request's shape rides in the failure line: 1.14.5-1.14.7 reports logged hundreds of these (8100, 9800, 10240 KB)
     // after the boot-time allocation log had stopped, so no report said whether RM asked for contiguous memory
     if (!md) { kprintf("NVRM-xnu:   inTaskWithPhysicalMask FAILED (%llu KB, page 0x%llx, contig %u, cache %u)\n",
-                       bytes >> 10, page_size, (unsigned)contiguous, cache_type); return NV_ERR_NO_MEMORY; }
+                       bytes >> 10, pageSize, (unsigned)contiguous, cache_type); return NV_ERR_NO_MEMORY; }
     if (md->prepare() != kIOReturnSuccess) { kprintf("NVRM-xnu:   prepare FAILED\n"); md->release(); return NV_ERR_NO_MEMORY; }
     void *va = md->getBytesNoCopy();
     if (zeroed && va) nvx2_memset(va, 0, (size_t)bytes);
@@ -1118,7 +1154,7 @@ NV_STATUS NV_API_CALL nv_alloc_pages(nv_state_t *nv, NvU32 page_count, NvU64 pag
     nv_xnu_alloc *a = (nv_xnu_alloc *)kern_os_malloc(sizeof *a);
     if (!a) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
     nvx2_memset(a, 0, sizeof *a);
-    a->md = md; a->va = va; a->page_size = page_size; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = cache_type;
+    a->md = md; a->va = va; a->page_size = pageSize; a->bytes = bytes; a->page_count = page_count; a->contig = contiguous; a->cache = cache_type;
     a->owner_pid = proc_selfpid();  // the client whose escape triggered this allocation; 0 for a kernel-thread (RM-internal) allocation
     a->ptes = (NvU64 *)kern_os_malloc((size_t)n * sizeof(NvU64));
     if (a->ptes) { for (NvU32 i = 0; i < n; i++) a->ptes[i] = pte_array[i]; a->nptes = n; }
@@ -1197,10 +1233,11 @@ NV_STATUS NV_API_CALL nv_dma_unmap_alloc(nv_dma_device_t *dev, NvU64 page_count,
 // the card's own secure boot is what decides whether an image may run.
 struct nv_xnu_fw_expected { const char *name; NvU64 bytes; const char *sha1; };
 static const nv_xnu_fw_expected nv_xnu_fw_set[] = {
-    { "gsp_ga10x.bin",    27043992ull, "2a4840509e4a8a51436c0550e444e22d4304e519" },
-    { "gsp_tu10x.bin",    22901632ull, "44efed1a8c98dc54039c714547785cce67293de3" },
-    { "ucodes_ga10x.bin", 58215936ull, "f9bf8077ad46314eebec97b195bad40ee0a7771c" },
-    { "ucodes_tu10x.bin",  8837632ull, "81b4f1593cc0ba9313680ad68dc46b867393ca80" },
+    // NVIDIA 620.70.06 (NV_XNU_FW_DIR above); these move together with that directory on every NVIDIA update
+    { "gsp_ga10x.bin",    18266264ull, "6af82922e1a09b7dc4a8ce4c321fbb9d2f81894b" },
+    { "gsp_tu10x.bin",    16692112ull, "e16ff38dd2f9db6958b02dea4582dc5dff9b21cc" },
+    { "ucodes_ga10x.bin", 56128512ull, "62e74fcdd2c22765993a36a796cec536eb2eed4b" },
+    { "ucodes_tu10x.bin", 12532480ull, "5ccef0d210a2cdc1f1a1becb3ff50dbad19c332b" },
 };
 static const nv_xnu_fw_expected *nv_xnu_fw_expect(const char *path)
 {
@@ -1226,6 +1263,20 @@ const void *NV_API_CALL nv_get_firmware(nv_state_t *nv, nv_firmware_type_t fw_ty
     vfs_context_t ctx = vfs_context_current();
     vnode_t vp = NULL;
     int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
+    // /Library is firmlinked to the Data volume, so NV_XNU_FW_DIR is unreachable whenever this driver
+    // starts before that volume is mounted (loaded from the boot collection it starts a few seconds
+    // after the root volume mounts, and every image comes back ENOENT, which RM reports only as
+    // "RmFetchGspRmImages: No firmware image found"). /usr/share is on the system volume and is not
+    // firmlinked, so it is readable with only the root volume mounted. A fallback, not a move, so an
+    // installer that places firmware the existing way keeps working.
+    if (err) {
+        char alt[256];
+        snprintf(alt, sizeof alt, "%s%s", NV_XNU_FW_ALT_DIR, path + sizeof(NV_XNU_FW_DIR) - 1);
+        kprintf("NVRM-xnu:   vnode_open failed %d on %s, trying %s\n", err, path, alt);
+        err = vnode_open(alt, FREAD, 0, 0, &vp, ctx);
+        // `path` is deliberately not reassigned: nv_xnu_fw_expect() keys the expected size and sha1 off
+        // the canonical NV_XNU_FW_DIR path, so the integrity check still applies to the fallback image.
+    }
     if (err) { kprintf("NVRM-xnu:   vnode_open failed %d\n", err); return NULL; }
     struct vnode_attr va; VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
     if (vnode_getattr(vp, &va, ctx) != 0) { kprintf("NVRM-xnu:   vnode_getattr failed\n"); vnode_close(vp, FREAD, ctx); return NULL; }
@@ -1421,13 +1472,13 @@ void  NV_API_CALL nv_acpi_methods_uninit(void) { TRC; }
 // fails with NV_ERR_NOT_SUPPORTED and NVKMS never calls nvkms_register_backlight().
 // Both are evaluated on the GPU's ACPI node, as kernel-open/nvidia/nv-acpi.c does. Only NBCI is answered:
 // RM asks each _DSM GUID for its functions separately (_acpiDsmSupportedFuncCacheInit), so every other
-// GUID (NVHG, MXM, NVOP, GPS, JT, NVPCF...) stays "not supported", as before.
+// GUID (NVHG, MXM, NVOP, JT...) stays "not supported", as before. GPS and NVPCF have their own opt-in boot-args
+// (nvrmgps, nvrmnvpcf; nvrm_dsm_route.h decides, nv_acpi_dsm_method serves).
 extern "C" {
 #include "nbci.h"
 }
+#include "nvrm_dsm_route.h"
 #define NV_XNU_MAX_ACPI_DSM_PARAM_SIZE 1024                                                  // NV_MAX_ACPI_DSM_PARAM_SIZE (nv-linux.h)
-static const NvU8 nv_xnu_nbci_guid[16] = { 0x75, 0x0B, 0xA5, 0xD4, 0xC7, 0x65, 0xF7, 0x46,      // NBCI_DSM_GUID_STR
-                                           0xBF, 0xB7, 0x41, 0x51, 0x4C, 0xEA, 0x02, 0x44 };    // (acpidsmguids.h)
 
 // The GPU's ACPI node: AppleACPIPCI puts its IOACPIPlane path on the PCI device as "acpi-path".
 // Cached per GPU (PCI address), kept retained for the life of the kext: a PC with two NVIDIA cards must ask each
@@ -1518,19 +1569,83 @@ NV_STATUS NV_API_CALL nv_acpi_dod_method(nv_state_t *nv, NvU32 *pOutData, NvU32 
     return st;
 }
 
+// Platform power (notebook power budget, Dynamic Boost). Two more opt-in _DSM families, each behind its own boot-arg and
+// independent of nvrmacpibl (which keeps gating NBCI and _DOD exactly as before):
+//   nvrmgps=1    GPS on the GPU's own ACPI node, any subfunction, revision as RM passes it.
+//   nvrmnvpcf=1  NVPCF on the platform's NVPCF device (HID NVDA0820), as the open kernel modules do with "\_SB.NPCF._DSM".
+// Arg3 is a Buffer of inParamSize bytes for both, as the open modules build it; firmware reads Arg3 of both with
+// CreateDWordField, which needs a Buffer. With neither set nothing here runs and RM sees the same answers as before.
+// nvrmtgp (nvrm_power.cpp) also opens the platform-power path because it relies on the notebook answers below.
+static bool nv_xnu_bootarg_flag(const char *name, int *cache)
+{
+    if (*cache < 0) { int v = 0; *cache = (PE_parse_boot_argn(name, &v, sizeof(v)) && v) ? 1 : 0; }
+    return *cache == 1;
+}
+static int nv_xnu_gps_cache = -1, nv_xnu_nvpcf_cache = -1, nv_xnu_tgp_cache = -1;
+static bool nv_xnu_gps_on(void)   { return nv_xnu_bootarg_flag("nvrmgps", &nv_xnu_gps_cache); }
+static bool nv_xnu_nvpcf_on(void) { return nv_xnu_bootarg_flag("nvrmnvpcf", &nv_xnu_nvpcf_cache); }
+extern "C" bool nv_xnu_platpower_enabled(void)
+{
+    return nv_xnu_gps_on() || nv_xnu_nvpcf_on() || nv_xnu_bootarg_flag("nvrmtgp", &nv_xnu_tgp_cache);
+}
+
+// First 20 calls, then every 256th.
+static bool nv_xnu_log_tick(volatile UInt32 *n) { UInt32 k = (UInt32)OSIncrementAtomic((volatile SInt32 *)n); return k < 20 || (k % 256) == 0; }
+
+// An IOACPIPlane device by its ACPI "name" (the _HID AppleACPIPlatform publishes), optionally tried by path first.
+// Looked up once and kept retained for the life of the kext; NULL is cached too.
+static IOACPIPlatformDevice *nv_xnu_acpi_find(const char *path, const char *hid)
+{
+    if (path) {
+        IORegistryEntry *e = IORegistryEntry::fromPath(path);
+        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+        if (d) return d;
+        OSSafeReleaseNULL(e);
+    }
+    const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
+    IORegistryIterator *it = plane ? IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively) : NULL;
+    if (!it) return NULL;
+    IOACPIPlatformDevice *found = NULL;
+    const size_t hl = strlen(hid);
+    while (IORegistryEntry *e = it->getNextObject()) {
+        IOACPIPlatformDevice *d = OSDynamicCast(IOACPIPlatformDevice, e);
+        OSData *n = d ? OSDynamicCast(OSData, d->getProperty("name")) : NULL;
+        if (!n || n->getLength() < hl || n->getLength() > hl + 1 || memcmp(n->getBytesNoCopy(), hid, hl) != 0) continue;
+        found = d; found->retain(); break;
+    }
+    it->release();
+    return found;
+}
+struct nv_xnu_acpi_cached { IOACPIPlatformDevice *dev; volatile SInt32 state; };   // state 0 unknown, 1 looked up
+static IOACPIPlatformDevice *nv_xnu_acpi_cached_get(nv_xnu_acpi_cached *c, const char *path, const char *hid)
+{
+    if (c->state) return c->dev;
+    IOACPIPlatformDevice *d = nv_xnu_acpi_find(path, hid);
+    if (!OSCompareAndSwapPtr(NULL, d, (void * volatile *)&c->dev)) { OSSafeReleaseNULL(d); }
+    else kprintf("NVRM-xnu: ACPI %s %s\n", hid, d ? "found" : "not found");
+    c->state = 1;
+    return c->dev;
+}
+static nv_xnu_acpi_cached nv_xnu_npcf_dev, nv_xnu_bat_dev;
+static IOACPIPlatformDevice *nv_xnu_npcf(void) { return nv_xnu_acpi_cached_get(&nv_xnu_npcf_dev, "IOACPIPlane:/_SB/NPCF", "NVDA0820"); }
+static IOACPIPlatformDevice *nv_xnu_battery(void) { return nv_xnu_acpi_cached_get(&nv_xnu_bat_dev, NULL, "PNP0C0A"); }
+
+// AML can sleep (embedded-controller mutexes); the open kernel modules refuse _DSM when they may not sleep. Same here.
+static bool nv_xnu_acpi_may_sleep(void) { return ml_get_interrupts_enabled() && !os_is_isr(); }
+
 NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU32 acpiDsmRev, NvBool acpiNvpcfDsmFunction,
                                          NvU32 acpiDsmSubFunction, void *pInParams, NvU16 inParamSize, NvU32 *outStatus,
                                          void *pOutData, NvU16 *pSize)
 {
     TRC;
-    if (!nv_xnu_acpi_backlight_on()) return NV_ERR_NOT_SUPPORTED;
+    const bool bl = nv_xnu_acpi_backlight_on(), gps = nv_xnu_gps_on(), pcf = nv_xnu_nvpcf_on();
+    if (!bl && !gps && !pcf) return NV_ERR_NOT_SUPPORTED;
     if (!pAcpiDsmGuid || !pInParams || inParamSize > NV_XNU_MAX_ACPI_DSM_PARAM_SIZE || !pOutData || !pSize)
         return NV_ERR_INVALID_ARGUMENT;
-    if (acpiNvpcfDsmFunction || memcmp(pAcpiDsmGuid, nv_xnu_nbci_guid, sizeof nv_xnu_nbci_guid) != 0 ||
-        (acpiDsmSubFunction != 0 /* NV_ACPI_ALL_FUNC_SUPPORT */ && acpiDsmSubFunction != NV_NBCI_FUNC_GETOBJBYTYPE &&
-         acpiDsmSubFunction != NV_NBCI_FUNC_GETBACKLIGHT))
-        return NV_ERR_NOT_SUPPORTED;
-    IOACPIPlatformDevice *acpi = nv_xnu_gpu_acpi(nv);
+    const enum nvrm_dsm_kind kind = nvrm_dsm_classify(pAcpiDsmGuid, acpiNvpcfDsmFunction ? 1 : 0, acpiDsmSubFunction, bl, gps, pcf);
+    if (kind == NVRM_DSM_REFUSE) return NV_ERR_NOT_SUPPORTED;
+    if (kind != NVRM_DSM_NBCI && !nv_xnu_acpi_may_sleep()) return NV_ERR_NOT_SUPPORTED;
+    IOACPIPlatformDevice *acpi = kind == NVRM_DSM_NVPCF ? nv_xnu_npcf() : nv_xnu_gpu_acpi(nv);
     if (!acpi) return NV_ERR_NOT_SUPPORTED;
 
     OSObject *args[4] = { OSData::withBytes(pAcpiDsmGuid, 16), OSNumber::withNumber(acpiDsmRev, 32),
@@ -1546,19 +1661,34 @@ NV_STATUS NV_API_CALL nv_acpi_dsm_method(nv_state_t *nv, NvU8 *pAcpiDsmGuid, NvU
         *pSize = (NvU16)len;
     }
     OSSafeReleaseNULL(o);
-    // One line per subfunction, every GETBACKLIGHT call. A flat cap of 8 lines was spent by the support query and
-    // the GETOBJBYTYPE fetches at GPU start, so a laptop log never showed whether the backlight table was asked for.
-    // For the support query the first word is the firmware's subfunction bitmask (bit 0x14 = GETBACKLIGHT).
-    static NvU32 loggedMask;
-    const NvU32 bit = 1u << (acpiDsmSubFunction & 31);
-    if (acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT || !(loggedMask & bit)) {
-        loggedMask |= bit;
-        NvU32 word = 0;
-        if (st == NV_OK && *pSize >= sizeof(word)) memcpy(&word, pOutData, sizeof(word));
-        kprintf("NVRM-xnu: NBCI _DSM 0x%x -> 0x%x (%u B%s0x%x)\n", acpiDsmSubFunction, st, (unsigned)*pSize,
-                acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT ? ", backlight table, first word " : ", first word ", word);
+    if (kind == NVRM_DSM_NBCI) {
+        // One line per subfunction, every GETBACKLIGHT call. A flat cap of 8 lines was spent by the support query and
+        // the GETOBJBYTYPE fetches at GPU start, so a laptop log never showed whether the backlight table was asked for.
+        // For the support query the first word is the firmware's subfunction bitmask (bit 0x14 = GETBACKLIGHT).
+        static NvU32 loggedMask;
+        const NvU32 bit = 1u << (acpiDsmSubFunction & 31);
+        if (acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT || !(loggedMask & bit)) {
+            loggedMask |= bit;
+            NvU32 word = 0;
+            if (st == NV_OK && *pSize >= sizeof(word)) memcpy(&word, pOutData, sizeof(word));
+            kprintf("NVRM-xnu: NBCI _DSM 0x%x -> 0x%x (%u B%s0x%x)\n", acpiDsmSubFunction, st, (unsigned)*pSize,
+                    acpiDsmSubFunction == NV_NBCI_FUNC_GETBACKLIGHT ? ", backlight table, first word " : ", first word ", word);
+        }
+    } else {
+        static volatile UInt32 nGps, nPcf;
+        if (nv_xnu_log_tick(kind == NVRM_DSM_GPS ? &nGps : &nPcf))
+            kprintf("NVRM-xnu: %s _DSM 0x%x rev 0x%x in %u B -> 0x%x (%u B, ioret 0x%x)\n", kind == NVRM_DSM_GPS ? "GPS" : "NVPCF",
+                    acpiDsmSubFunction, acpiDsmRev, (unsigned)inParamSize, st, (unsigned)*pSize, r);
     }
     return st;
+}
+
+// RM's view of the platform: it only feeds the SYS static config bIsNotebook and the RTD3 default. With a platform-power
+// boot-arg set, a notebook is a machine whose ACPI has the NVPCF device or a control-method battery.
+extern "C" NvBool nv_xnu_power_is_notebook(void)
+{
+    if (!nv_xnu_platpower_enabled()) return NV_FALSE;
+    return nvrm_dsm_is_notebook(1, nv_xnu_npcf() != NULL, nv_xnu_battery() != NULL) ? NV_TRUE : NV_FALSE;
 }
 void  NV_API_CALL nv_get_screen_info(nv_state_t *nv, NvU64 *pa, NvU32 *w, NvU32 *h, NvU32 *depth, NvU32 *pitch, NvU64 *size)
 {
@@ -1615,12 +1745,14 @@ void NV_API_CALL nv_destroy_nano_timer(nv_state_t *nv, nv_nano_timer_t *t)
 }
 
 extern "C" nv_file_private_t *nv_xnu_lookup_fd(NvS32 fd, void **priv, NvBool *isCtl);
-extern "C" nv_alloc_mapping_context_t *nv_xnu_mmap_context(void *priv);
-nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, NvBool ctl, void **os_private)
+extern "C" void nv_xnu_put_client(void *priv);
+extern "C" void nv_xnu_note_map_len(NvU64 bytes);
+// NVIDIA 620 dropped the control/device argument: every caller now checks it with nv_verify_nvfp_control_or_put
+// (nv.h), which asks nv_get_state_ptr_from_nvfp and drops the reference on a mismatch.
+nv_file_private_t *NV_API_CALL nv_get_file_private(NvS32 fd, void **os_private)
 {
     TRC; NvBool isCtl = NV_FALSE; nv_file_private_t *fp = nv_xnu_lookup_fd(fd, os_private, &isCtl);
     if (!fp) { kprintf("NVRM-xnu: nv_get_file_private(fd %d) -> none\n", fd); return NULL; }
-    if (!!isCtl != !!ctl) { kprintf("NVRM-xnu: nv_get_file_private(fd %d): wanted %s, is %s\n", fd, ctl ? "ctl" : "device", isCtl ? "ctl" : "device"); return NULL; }
     return fp;
 }
 extern "C" IOMemoryDescriptor *nv_xnu_alloc_md(void *priv, NvU64 *bytes, NvU32 *cache)
@@ -1642,6 +1774,11 @@ NV_STATUS NV_API_CALL nv_alloc_user_mapping(nv_state_t *nv, void *pAllocPrivate,
     addr64_t phys = a->md->getPhysicalSegment((IOByteCount)(pageIndex * PAGE_SIZE), &len, kIOMemoryMapperNone);
     if (!phys) return NV_ERR_GENERIC;
     *pUserAddress = (NvU64)phys + pageOffset; if (ppPrivate) *ppPrivate = NULL;
+    // The bytes RM validated for this user mapping, from page_index's first byte; the map path clamps to them.
+    // An overflowing sum reports 0, which the map path refuses.
+    NvU64 validated = 0;
+    if (!__builtin_add_overflow((NvU64)pageOffset, size, &validated)) nv_xnu_note_map_len(validated);
+    else nv_xnu_note_map_len(0);
     return NV_OK;
 }
 void NV_API_CALL nv_free_user_mapping(nv_state_t *nv, void *pAllocPrivate, NvU64 userAddress, void *pPrivate) { TRC; }
@@ -1656,31 +1793,30 @@ NV_STATUS NV_API_CALL os_match_mmap_offset(void *pAllocPrivate, NvU64 offset, Nv
     kprintf("NVRM-xnu: os_match_mmap_offset: 0x%llx not in a %u-page alloc\n", offset, a->page_count);
     return NV_ERR_OBJECT_NOT_FOUND;
 }
-NV_STATUS NV_API_CALL nv_add_mapping_context_to_file(nv_state_t *nv, nv_usermap_access_params_t *nvuap, NvU32 prot, void *pAllocPriv, NvU64 pageIndex, NvU32 fd)
-{
-    TRC; void *priv = NULL;
-    nv_file_private_t *nvfp = nv_get_file_private((NvS32)fd, NV_IS_CTL_DEVICE(nv), &priv);
-    if (!nvfp) return NV_ERR_INVALID_ARGUMENT;
-    nv_alloc_mapping_context_t *c = nv_xnu_mmap_context(priv);
-    if (!c) return NV_ERR_INVALID_ARGUMENT;
-    if (c->valid) return NV_ERR_STATE_IN_USE;
-    nvx2_memset(c, 0, sizeof *c);
-    if (NV_IS_CTL_DEVICE(nv)) { c->alloc = pAllocPriv; c->page_index = pageIndex; }
-    else {
-        NvU64 n = nvuap->memArea.numRanges;
-        if (n == 0 || n > 4096) return NV_ERR_INVALID_ARGUMENT;
-        c->memArea.pRanges = (MemoryRange *)kern_os_malloc((size_t)(sizeof(MemoryRange) * n));
-        if (!c->memArea.pRanges) return NV_ERR_NO_MEMORY;
-        nvx2_memcpy(c->memArea.pRanges, nvuap->memArea.pRanges, (size_t)(sizeof(MemoryRange) * n));
-        c->memArea.numRanges = n;
-    }
-    c->access_start = nvuap->access_start; c->access_size = nvuap->access_size;
-    c->prot = prot; c->caching = nvuap->caching; c->valid = NV_TRUE;
-    if (nv_xnu_chat()) kprintf("NVRM-xnu: mapping context on fd %u: %s page_index=%llu ranges=%llu access=0x%llx+0x%llx caching=%u prot=0x%x\n",
-            fd, NV_IS_CTL_DEVICE(nv) ? "sysmem" : "device", pageIndex, c->memArea.numRanges, c->access_start, c->access_size, c->caching, prot);
-    return NV_OK;
-}
-void NV_API_CALL nv_put_file_private(void *os_private) { TRC; }
+void NV_API_CALL nv_put_file_private(void *os_private) { TRC; nv_xnu_put_client(os_private); }
+
+// ---- NVIDIA 620 OS-interface additions RM calls ---------------------------------------------------------------------
+// TDISP (trusted device DMA for confidential computing) is never enabled here; Linux sets this only when the kernel
+// and platform support it. RM reads it as data.
+extern "C" NvBool os_tdisp_enabled;
+NvBool os_tdisp_enabled = NV_FALSE;
+// Mapping reference on an allocation (os.c osMapSystemMemory / osUnmapSystemMemory). Linux counts it so nv_free_pages
+// can tell a still-mapped allocation; here a user mapping holds a retained IOMemoryDescriptor of the allocation's pages
+// (nv_xnu_alloc_md), which already keeps them alive, so the count is kept for the leak report and nothing waits on it.
+static volatile SInt64 nv_xnu_user_map_refs = 0;
+void NV_API_CALL nv_inc_alloc_refcount(void *pAllocPrivate) { TRC; if (pAllocPrivate) OSIncrementAtomic64(&nv_xnu_user_map_refs); }
+void NV_API_CALL nv_dec_alloc_refcount(nv_state_t *nv, void *pAllocPrivate) { TRC; if (pAllocPrivate) OSDecrementAtomic64(&nv_xnu_user_map_refs); }
+// Peer-to-peer resource mapping through dma_map_resource has no macOS counterpart; RM falls back when this is false.
+NvBool NV_API_CALL nv_dma_is_map_resource_usable(nv_dma_device_t *dma_dev) { TRC; return NV_FALSE; }
+// A memory carve-out is an SoC (Tegra) concept; discrete GPUs have none.
+NV_STATUS NV_API_CALL nv_get_carveout_info(NvU64 *base, NvU64 *size) { TRC; return NV_ERR_NOT_SUPPORTED; }
+// Linux ftrace tracepoint for GPU operations; nothing listens on macOS.
+NV_STATUS NV_API_CALL nv_emit_tracepoint_gpu_op_event(nv_state_t *nv, const nv_gpu_op_event_t *op_event) { TRC; return NV_OK; }
+// Device-certificate reads serve SPDM attestation for confidential computing, which this driver does not enable.
+NV_STATUS NV_API_CALL os_read_device_certificate(void *nv_state, NvU8 *pBuffer, NvU32 *pBufferSize) { TRC; return NV_ERR_NOT_SUPPORTED; }
+NV_STATUS NV_API_CALL os_read_device_cert_digests(void *nv_state, const NvU8 *pCertChain, NvU32 certChainSize,
+                                                  NvU8 *pTsmDigest, NvU8 *pLocalDigest, NvU32 *pDigestSize)
+{ TRC; return NV_ERR_NOT_SUPPORTED; }
 NvBool NV_API_CALL nv_is_gpu_accessible(nv_state_t *nv) { TRC; return NV_TRUE; }
 static nv_state_t nv_xnu_ctl_state;
 nv_state_t *NV_API_CALL nv_get_ctl_state(void)
@@ -1695,27 +1831,73 @@ struct nv_xnu_ureg { nv_xnu_alloc a; nv_xnu_upin *pin; void *import_priv; };
 static const NvU32 kNvUpinMagic = 0x55504e31u;
 static volatile SInt64 nv_upin_live = 0, nv_upin_pages = 0, nv_upin_total = 0;
 static const NvU64 kNvUpinMaxPages = 1ULL << 20;
+// The most pages all clients may hold pinned together (a quarter of RAM, at least 1 GiB; see nvrm_caller_policy.h).
+// Unprivileged callers may use three quarters of it. A pin over the cap is logged and allowed; boot-arg nvrmpincap=1 refuses it.
+extern "C" int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+static UInt64 nv_upin_ram_bytes(void)
+{
+    static UInt64 ram = 0;
+    if (!ram) {
+        UInt64 mem = 0; size_t l = sizeof mem;
+        if (sysctlbyname("hw.memsize", &mem, &l, NULL, 0) != 0 || !mem) mem = 4ULL << 30;   // unreadable: the 1 GiB floor applies
+        ram = mem;
+    }
+    return ram;
+}
+static NvU64 nv_upin_cap_pages(void) { return nvrm_pin_cap_pages(nv_upin_ram_bytes()); }
+static bool nv_upin_enforce(void)
+{
+    static int on = -1;
+    if (on < 0) { uint32_t v = 0; on = (PE_parse_boot_argn("nvrmpincap", &v, sizeof v) && v == 1) ? 1 : 0; }
+    return on != 0;
+}
 
 NV_STATUS NV_API_CALL os_lock_user_pages(void *address, NvU64 page_count, void **page_array, NvU32 flags)
 {
     if (!address || !page_count || !page_array || ((uintptr_t)address & PAGE_MASK)) return NV_ERR_INVALID_ARGUMENT;
     if (page_count > kNvUpinMaxPages) return NV_ERR_INVALID_LIMIT;
+    {
+        const NvU64 cap = nv_upin_cap_pages();
+        const int priv = nvrm_uid_privileged((uint32_t)kauth_getuid());
+        const NvU64 live = (NvU64)nv_upin_pages;
+        if (!nvrm_pin_admit(live, page_count, cap, priv)) {
+            OSIncrementAtomic64((volatile SInt64 *)&nv_upin_refused_n);
+            nv_pm_note(11, 0, page_count * PAGE_SIZE, ((NvU64)(uint32_t)kauth_getuid() << 32) | (NvU32)proc_selfpid());   // extra: uid high, pid low
+            if (nv_upin_enforce()) return NV_ERR_INVALID_LIMIT;
+        } else if (live + page_count > cap / 2) {
+            static SInt32 halfLogged;
+            if (OSIncrementAtomic(&halfLogged) < 8) nv_pm_note(12, 0, page_count * PAGE_SIZE, live * PAGE_SIZE);
+        }
+    }
+    // The hard ceiling (nvrm_pin_hard_admit) is checked against a reservation taken first, so concurrent pins cannot
+    // all pass on the same old total. The reservation is the live count itself: given back on every failure below,
+    // and by os_unlock_user_pages after a success.
+    {
+        const SInt64 after = OSAddAtomic64((SInt64)page_count, &nv_upin_pages) + (SInt64)page_count;
+        if (!nvrm_pin_hard_admit((NvU64)after, nv_upin_ram_bytes(), nvrm_uid_privileged((uint32_t)kauth_getuid()))) {
+            OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages);
+            OSIncrementAtomic64((volatile SInt64 *)&nv_upin_refused_n);
+            nv_pm_note(11, 0, page_count * PAGE_SIZE, ((NvU64)(uint32_t)kauth_getuid() << 32) | (NvU32)proc_selfpid());
+            return NV_ERR_INVALID_LIMIT;
+        }
+    }
     const bool write = (flags & 1u) != 0;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)(uintptr_t)address,
                                                                   (mach_vm_size_t)(page_count * PAGE_SIZE),
                                                                   write ? kIODirectionInOut : kIODirectionOut, current_task());
-    if (!md) return NV_ERR_NO_MEMORY;
+    if (!md) { OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages); return NV_ERR_NO_MEMORY; }
     const IOReturn pr = md->prepare();
     if (pr != kIOReturnSuccess) {
         md->release();
+        OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages);
         kprintf("NVRM-xnu: os_lock_user_pages(%p, %llu pages) prepare -> 0x%x\n", address, page_count, pr);
         return NV_ERR_INVALID_ADDRESS;
     }
     nv_xnu_upin *p = (nv_xnu_upin *)kern_os_malloc(sizeof *p);
-    if (!p) { md->complete(); md->release(); return NV_ERR_NO_MEMORY; }
+    if (!p) { md->complete(); md->release(); OSAddAtomic64(-(SInt64)page_count, &nv_upin_pages); return NV_ERR_NO_MEMORY; }
     p->magic = kNvUpinMagic; p->md = md; p->page_count = page_count;
     *page_array = p;
-    OSIncrementAtomic64(&nv_upin_live); OSAddAtomic64((SInt64)page_count, &nv_upin_pages);
+    OSIncrementAtomic64(&nv_upin_live);   // nv_upin_pages was counted by the reservation above
     const SInt64 k = OSIncrementAtomic64(&nv_upin_total);
     if (k < 4 || ((k + 1) & 0x3FF) == 0)
         kprintf("NVRM-xnu: user pages PINNED #%lld: %llu pages at %p (%s) | live pins %lld, %lld pages\n",

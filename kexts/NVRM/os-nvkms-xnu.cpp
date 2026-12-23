@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #include "nv-xnu.h"
@@ -11,9 +11,17 @@
 #include <mach/task.h>
 #include <sys/proc.h>
 extern "C" {
+// NVIDIA's open-gpu-kernel-modules headers (third-party) carry their own integer-conversion warnings under the kernel
+// compiler's defaults; the exception is scoped to these includes and our code below stays checked.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wsign-conversion"
+#pragma clang diagnostic ignored "-Wimplicit-int-conversion"
+#pragma clang diagnostic ignored "-Wshorten-64-to-32"
+#pragma clang diagnostic ignored "-Wc99-designator"
 #include "nvidia-modeset-os-interface.h"
 #include "nv-gpu-info.h"
 #include "nvUnixVersion.h"
+#pragma clang diagnostic pop
 }
 
 static inline void nvu_memset(void *p, int c, size_t n) { __asm__ __volatile__("rep stosb" : "+D"(p), "+c"(n) : "a"(c) : "memory"); }
@@ -230,6 +238,10 @@ enum NvKmsFrlRateForce nvkms_force_frl_rate(void) { return NVKMS_FRL_RATE_FORCE_
 NvBool nvkms_conceal_vrr_caps(void)             { return NV_FALSE; }
 NvBool nvkms_enhanced_pcon_support(void)        { return NV_FALSE; }
 NvBool nvkms_output_rounding_fix(void)          { return NV_TRUE; }
+// NVIDIA 620: gates a NEW single-GPU multi-head fliplock path (Linux default true). 615, which every shipped driver
+// used, returned before enabling fliplock on one GPU; false keeps that scan-out behaviour exactly. Turning it on
+// changes what the heads flip on, so it needs its own WindowServer gate first.
+NvBool nvkms_opportunistic_flip_sync(void)      { return NV_FALSE; }
 NvBool nvkms_disable_hdmi_frl(void)             { return NV_FALSE; }
 NvBool nvkms_disable_vrr_memclk_switch(void)    { return NV_FALSE; }
 NvBool nvkms_hdmi_deepcolor(void)               { return NV_TRUE; }

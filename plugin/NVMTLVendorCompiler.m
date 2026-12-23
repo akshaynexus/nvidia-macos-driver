@@ -1,7 +1,7 @@
 /*
  * NullMoth NVIDIA driver for macOS
  * Copyright (c) 2026 NullMoth Systems.
- * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 
 #import <Foundation/Foundation.h>
@@ -32,7 +32,7 @@ static bool nvmtl_vendor_enabled(void) {
 
 static const char *nvmtl_vendor_plugin_path(void) {
     const char *p = getenv("NVMTL_VENDOR_PLUGIN_PATH");
-    return (p && *p) ? p : NVMTL_VENDOR_PLUGIN;
+    return (p && *p && nvmtl_code_path_allowed(p)) ? p : NVMTL_VENDOR_PLUGIN;
 }
 
 struct nvmtl_hwinfo {
@@ -582,7 +582,7 @@ id nvmtl_vendor_apple_pipeline(id device, id function)
 
     NSError *fe = nil;
     id af = nil;
-    if (f->_fcv) af = [twin newFunctionWithName:f->_fname constantValues:f->_fcv error:&fe];
+    if (f->_fcv) { if (@available(macOS 10.12, *)) af = [twin newFunctionWithName:f->_fname constantValues:f->_fcv error:&fe]; }
     if (!af) af = [twin newFunctionWithName:f->_fname];
     if (!af) {
         nvlog("apple pipeline: the twin has no function \"%s\" — refusing rather than handing "

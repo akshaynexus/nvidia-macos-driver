@@ -30,7 +30,8 @@ typedef int SInt32;
 // ---- a fake NVRAM: the calls the guard makes, over a map that survives "reboots"; two knobs model a registry that
 // is not published yet (fromPath returns NULL) and a write that fails ----
 static bool gOptionsGone, gWritesFail;
-struct OSObject { virtual ~OSObject() {} void release() { delete this; } };
+struct OSBoolean;
+struct OSObject { virtual ~OSObject() {} virtual bool isStatic() const { return false; } void release() { if (!isStatic()) delete this; } };
 struct OSData : OSObject {
     std::vector<unsigned char> b;
     static OSData *withBytes(const void *p, unsigned n) { OSData *d = new OSData; d->b.assign((const unsigned char *)p, (const unsigned char *)p + n); return d; }
@@ -39,12 +40,25 @@ struct OSData : OSObject {
 };
 template <class T> T *OSDynamicCast_impl(OSObject *o) { return dynamic_cast<T *>(o); }
 #define OSDynamicCast(T, o) OSDynamicCast_impl<T>(o)
-static std::map<std::string, std::vector<unsigned char>> gNvram;
+static std::map<std::string, std::vector<unsigned char>> gNvram, gSynced;   // gSynced: what reached the firmware
+struct OSBoolean : OSObject { bool isStatic() const override { return true; } };
+static OSBoolean gTrueObj, gFalseObj;
+#define kOSBooleanTrue (&gTrueObj)
+#define kOSBooleanFalse (&gFalseObj)
+static std::map<std::string, OSObject *> gRoot;   // the registry root: per boot (this process), never in NVRAM
+struct RootRef : OSObject { OSObject *o; void release() {} };
+#define kIONVRAMSyncNowPropertyKey "IONVRAM-SYNCNOW-PROPERTY"
 struct IORegistryEntry : OSObject {
+    bool root = false;
     static IORegistryEntry *fromPath(const char *, int) { return gOptionsGone ? nullptr : new IORegistryEntry; }
-    OSObject *copyProperty(const char *k) { auto it = gNvram.find(k); return it == gNvram.end() ? nullptr : OSData::withBytes(it->second.data(), (unsigned)it->second.size()); }
+    static IORegistryEntry *getRegistryRoot() { static IORegistryEntry r; r.root = true; return &r; }
+    OSObject *copyProperty(const char *k) {
+        if (root) { auto it = gRoot.find(k); return it == gRoot.end() ? nullptr : it->second; }
+        auto it = gNvram.find(k); return it == gNvram.end() ? nullptr : OSData::withBytes(it->second.data(), (unsigned)it->second.size()); }
     bool setProperty(const char *k, OSData *d) { if (gWritesFail) return false; gNvram[k] = d->b; return true; }
     void removeProperty(const char *k) { if (!gWritesFail) gNvram.erase(k); }
+    // the sync key copies the kernel's NVRAM to the firmware; nothing else does until a clean shutdown
+    bool setProperty(const char *k, OSObject *o) { if (root) { gRoot[k] = o; return true; } if (!strcmp(k, kIONVRAMSyncNowPropertyKey)) gSynced = gNvram; return true; }
 };
 static int gIODTPlane = 0;
 typedef void *thread_t;
@@ -60,11 +74,13 @@ int main(int argc, char **argv) {
     const std::string sc = argc > 1 ? argv[1] : "";
     if (argc > 2) for (const char *p = argv[2]; *p;) { const char *e = strchr(p, '='); const char *c = strchr(p, ','); if (!c) c = p + strlen(p);
         std::string k(p, e), v(e + 1, c); gNvram[k] = std::vector<unsigned char>(v.begin(), v.end()); p = *c ? c + 1 : c; }
+    gSynced = gNvram;   // what the firmware held when this boot began
     const bool off = nvrm_driver_off();
     if (!off) {
         gOptionsGone = sc.find("nooptions-at-start") != std::string::npos;      // registry not published when NVRM started
         nvrm_guard_count_start();
         gOptionsGone = false;
+        if (nvrm_driver_off() != off) { printf("off=9 starts=%u ok=0\nSPLIT\n", starts()); return 0; }   // NVAccel, NVRMFB
         const bool wait = sc.find("wait") != std::string::npos;
         if (wait) {
             gWritesFail = sc.find("pausefail") != std::string::npos;             // the pause could not be written
@@ -85,6 +101,7 @@ int main(int argc, char **argv) {
         nvrm_guard_display_up("test");
     }
 out:
+    if (sc.find("panic") != std::string::npos) gNvram = gSynced;            // a panic: only what was synced survives
     printf("off=%d starts=%u ok=%d\n", off, starts(), gNvram.count(NVRM_GUARD_OK_VAR) ? 1 : 0);
     for (auto &kv : gNvram) { printf("NV %s=", kv.first.c_str()); for (unsigned char c : kv.second) printf("%c", c); printf("\n"); }
     return 0;
@@ -122,6 +139,11 @@ def check(name, ok, detail=''):
 
 
 exe = build(body)
+r = boots(exe, ['hang', 'wait-dark'])
+check('on start 2 the accelerator and framebuffer get the same answer NVRM got before it counted (#633)',
+      r[1][0] == 0 and r[1][1] == 2, r)
+o = subprocess.run([str(exe), 'wait-dark', 'nullmoth-nv-starts=\x01'], capture_output=True, text=True).stdout
+check('negative control: no kext sees a different answer than NVRM in the same boot', 'SPLIT' not in o, o)
 r = boots(exe, ['good', 'good'])
 check('a start that lights its display leaves no count', [x[:2] for x in r] == [(0, 0), (0, 0)], r)
 r = boots(exe, ['hang', 'hang', 'good'])
@@ -155,10 +177,17 @@ headless = accel[h0:accel.index('void deliverModeChange()', h0)]
 check('the headless fallback does not clear the guard', 'nvrm_guard_display_up(' not in headless)
 fb = (root / 'kexts/NVRMFB/fb/nvrm-fb.cpp').read_text()
 check('the framebuffer clears it on a connector list with no display', 'if (n > 0 && gNDpy == 0) fbGuardCleared(' in fb)
+# a start that panics never reaches a clean shutdown, so only a synced counter survives it (#529: six panicking boots, "start 1" each)
+r = boots(exe, ['hang-panic', 'hang-panic', 'good'])
+check('two starts that panic switch the driver off on the third boot (the count is synced, not left in the kernel copy)', r[2][0] == 1, r)
+nosync = body.replace('if (options) options->setProperty(kIONVRAMSyncNowPropertyKey, kOSBooleanTrue);', '(void)options;')
+assert nosync != body
+r = boots(build(nosync), ['hang-panic', 'hang-panic', 'good'])
+check('negative control: without the sync the panicking starts never add up (the field report)', r[2][0] == 0 and r[1][1] == 0, r)   # nothing reaches the firmware, so every boot logs start 1
 # negative control: the guard without the wait exemption switches the Mac off after two resets during the wait
 control = body.replace('nvrm_guard_pause_for_wait(unsigned ms)\n{', 'nvrm_guard_pause_for_wait(unsigned ms)\n{ (void)ms; return;')
 assert control != body
 r = boots(build(control), ['wait-reset-in-wait', 'wait-reset-in-wait', 'wait'])
 check('negative control: without the exemption two resets in the wait switch the driver off', r[2][0] == 1, r)
-print(f'boot guard wait: {15 - fails} of 15 arms')
+print(f'boot guard wait: {17 - fails} of 17 arms')
 raise SystemExit(1 if fails else 0)

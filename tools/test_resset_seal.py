@@ -37,6 +37,9 @@ HARNESS = r'''
 static _Atomic unsigned long gRes2Tick;
 static _Atomic long gRefs;
 static inline void nvmtl_resref(id o, int d) { atomic_fetch_add(&gRefs, d); }
+// the argument guard (BUG-07) has its own oracle (b8 patches bug07_resset_guard_oracle); these tests are about the set, so it accepts everything
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) __attribute__((unused));
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) { (void)op; (void)ret; return YES; }
 ''' + iface + '\n' + impl + r'''
 @interface Tok : NSObject @end
 @implementation Tok @end
@@ -104,13 +107,16 @@ with tempfile.TemporaryDirectory() as d:
     check('negative control: the old copy-then-clear seal loses resources under the same race', oheld < oadded,
           f'{oheld} held of {oadded} added')
 
-    lazy = subprocess.run([str(exe), 'lazy'], capture_output=True, text=True, timeout=300)
+    # the race fires rarely on some machines (measured: 1 run in 6), so the control gets a bounded number of tries
+    for _try in range(30):
+        lazy = subprocess.run([str(exe), 'lazy'], capture_output=True, text=True, timeout=300)
+        if lazy.returncode != 0 or (lazy.stdout.split() and int(lazy.stdout.split()[0]) > 0): break
     eager = subprocess.run([str(exe), 'eager'], capture_output=True, text=True, timeout=300)
     lazy_lost = int(lazy.stdout.split()[0]) if lazy.returncode == 0 and lazy.stdout.split() else -1
     eager_lost = int(eager.stdout.split()[0]) if eager.returncode == 0 and eager.stdout.split() else -1
     check('negative control: a set made lazily by two encoder threads loses resources or crashes',
           lazy.returncode != 0 or lazy_lost > 0,
-          f'exit {lazy.returncode}, {lazy_lost} lost in 20000 command buffers' if lazy.returncode == 0 else f'crashed, exit {lazy.returncode}')
+          f'try {_try + 1}, exit {lazy.returncode}, {lazy_lost} lost in 20000 command buffers' if lazy.returncode == 0 else f'crashed, exit {lazy.returncode}')
     check('a set made with the command buffer keeps both threads\' resources', eager.returncode == 0 and eager_lost == 0,
           f'exit {eager.returncode}, {eager_lost} lost in 20000 command buffers')
 
